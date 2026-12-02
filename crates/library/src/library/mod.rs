@@ -10,8 +10,8 @@ pub mod scan_service;
 pub mod tags;
 
 pub use db::{
-    cache_root, default_database_path, detect_source_kinds, LibraryDb, LibraryError, ImportCalibration, LoadedCues,
-    Result, DEFAULT_CACHE_DIR, SCHEMA_VERSION,
+    cache_root, default_database_path, detect_source_kinds, install_cache_root, LibraryDb, LibraryError,
+    ImportCalibration, LoadedCues, Result, DEFAULT_CACHE_DIR, SCHEMA_VERSION,
 };
 pub use model::{
     FileTags, Playlist, ScanDepth, ScanEvent, ScanStats, Source, SourceKind, SourceOrigin,

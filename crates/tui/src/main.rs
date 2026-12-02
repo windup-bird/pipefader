@@ -25,7 +25,22 @@ fn main() {
     let args = CliArgs::parse();
     // One config for the whole run: `--profile` names it, otherwise the platform default is used
     // and created from the shipped template on the first start.
-    let mut config = match profile::load_or_create(args.config.as_deref()) {
+    let loaded = match args.config.as_deref() {
+        Some(path) => profile::load_or_create(Some(path)),
+        None => {
+            // A directory we cannot write to is not fatal: the session runs the built-in template,
+            // which keeps everything readable, only the edits have nowhere to go.
+            let path = match profile::ensure_default() {
+                Ok(path) => path.map(|path| path.display().to_string()),
+                Err(err) => {
+                    eprintln!("warning: seed: {err}");
+                    None
+                }
+            };
+            profile::load_or_create(path.as_deref())
+        }
+    };
+    let mut config = match loaded {
         Ok(config) => config,
         Err(err) => {
             eprintln!("error: {err}");

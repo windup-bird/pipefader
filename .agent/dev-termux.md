@@ -1,8 +1,16 @@
-# 构建方式(termux chroot)
+# termux chroot
 
-这份只适用于 termux chroot（aarch64 Arch Linux + 系统 clang wrapper）。本机 x86_64 的 release 构建走 `android-build.md`，不要把这里的 wrapper 套过去。
+只适用于 termux chroot（aarch64 Arch Linux + 系统 clang wrapper）。桌面和 APK 的常规构建分别在 `.agent/dev-linux.md` 和 `.agent/dev-windows.md`，不要把这里的 wrapper 套过去。
 
-宿主机是 aarch64 Arch Linux，NDK 自带的 clang/lld 是 x86_64，直接跑会 `Exec format error`。所以用系统 clang 23 + lld，配 NDK 28 的 sysroot 和静态库，写一个 wrapper 覆盖 CC/CXX/linker，绕开 cargo-ndk。wrapper 在 `/tmp/android-cross/clang`，重启就没了，内容如下（`clang++` 是指向它的软链）：
+环境用同一个脚本，只是路径换成 home 下的：
+
+```sh
+PF_HOME=$HOME PF_NDK=$HOME/android-sdk/ndk/28.2.13676358 . scripts/env.sh
+```
+
+Flutter SDK 在 `~/flutter`（`PF_HOME/flutter/bin` 已经进 PATH），`GIT_CONFIG_*` 也就指向 `~/flutter` 不再是 `/opt/flutter`。
+
+宿主机是 aarch64 Arch，NDK 自带的 clang/lld 是 x86_64，直接跑会 `Exec format error`。所以用系统 clang + lld，配 NDK 28 的 sysroot 和静态库，写一个 wrapper 覆盖 CC/CXX/linker，绕开 cargo-ndk。wrapper 在 `/tmp/android-cross/clang`，重启就没了，内容如下（`clang++` 是指向它的软链）：
 
 ```sh
 #!/bin/bash
@@ -52,8 +60,6 @@ cd flutter && env CI=true FLUTTER_SUPPRESS_ANALYTICS=true \
   flutter build apk --debug --target-platform android-arm64
 ```
 
-`jniLibs/` 不进版本库，每次改 Rust 都要重新拷；只改 Dart 不用重编 Rust，但 `flutter build` 仍会打包目录里现有的那份 `.so`，注意别拿旧的。
-
-两个和打包相关的坑。直接 `cd flutter/android && ./gradlew assembleDebug` 会因为 AGP 的合成 CMake 任务去跑 SDK 里下载的 x86_64 `cmake 3.22.1`，报 `cannot execute binary file`；走 `flutter build` 时工具会传 `-Pflutter.androidSdkRoot` 和已装 NDK 列表，合成任务不触发，所以别绕开 flutter。`flutter --version` 和版本检查会 `git fetch github.com` 卡住（网络到 GitHub 不通），用 `CI=true` 可以让它跳过；测 Flutter 的话同 `.agent/testing.md`，但这个环境里 SDK 是 `~/flutter`，不是 `/opt/flutter`。
+两个和打包相关的坑。直接 `cd flutter/android && ./gradlew assembleDebug` 会因为 AGP 的合成 CMake 任务去跑 SDK 里下载的 x86_64 `cmake 3.22.1`，报 `cannot execute binary file`；走 `flutter build` 时工具会传 `-Pflutter.androidSdkRoot` 和已装 NDK 列表，合成任务不触发，所以别绕开 flutter。`flutter --version` 和版本检查会 `git fetch github.com` 卡住，用 `CI=true` 跳过。这个环境里 Flutter SDK 是 `~/flutter`，不是 `/opt/flutter`，其余测试命令同 `.agent/dev-linux.md`。
 
 Rust 的 android std 是手动装的：rustup 源写死 tuna、`rustup target add` 会 404，从 USTC 下 `rust-std-*-aarch64-linux-android.tar.xz` 解压进 toolchain（`--strip-components=2`），再往 `lib/rustlib/components` 追加一行。`rustup target list` 不一定显示，但 `rustlib/aarch64-linux-android` 在就能编。

@@ -19,9 +19,9 @@ pub use grid_compiler::GridCompiler;
 pub use loudness::loudness_db;
 pub use library::Result;
 pub use library::{
-    cache_root, default_database_path, detect_source_kinds, FileTags, LibraryDb, LibraryError,
-    ImportCalibration, LoadedCues, Playlist, ScanDepth, ScanEvent, ScanProgress, ScanService,
-    ScanStats, Source, SourceKind, SourceOrigin, TrackLoad, TrackRow,
+    cache_root, default_database_path, detect_source_kinds, install_cache_root, FileTags, LibraryDb,
+    LibraryError, ImportCalibration, LoadedCues, Playlist, ScanDepth, ScanEvent, ScanProgress,
+    ScanService, ScanStats, Source, SourceKind, SourceOrigin, TrackLoad, TrackRow,
 };
 pub use track::{Metadata, TrackId, TrackInfo};
 pub use waveform::{BandPeaks, StereoPeaks, Waveform, BASE_BUCKET};

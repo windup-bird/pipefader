@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use protocol::{BeatGrid, HotCue, TrackAnalysis};
@@ -23,24 +23,77 @@ const ANALYSIS_ALGORITHM: &str = "pipefader";
 const ANALYSIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// Where the cache lives: `$PIPEFADER_CACHE`, or `.cache` in the working directory.
+/// Where the cache lives when nothing names it: `./.cache`, which is what a checkout run from its
+/// own root already used.
 pub const DEFAULT_CACHE_DIR: &str = ".cache";
 
+/// The directory a front-end installs: Android's files directory, or an override the host picked.
+/// A `OnceLock` because the session must not switch databases under its own feet.
+static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Installs the cache directory the host owns. The first installation wins.
+pub fn install_cache_root(dir: PathBuf) {
+    let _ = CACHE_ROOT.set(dir);
+}
+
+/// The cache directory: `$PIPEFADER_CACHE`, else the host-installed one, else the platform's
+/// per-user cache directory, else `.cache` under the working directory.
 pub fn cache_root() -> PathBuf {
     let override_dir = std::env::var("PIPEFADER_CACHE").ok();
-    cache_root_from(override_dir.as_deref())
+    cache_root_from(
+        override_dir.as_deref(),
+        CACHE_ROOT.get().cloned(),
+        platform_cache_dir(),
+    )
 }
 
-fn cache_root_from(override_dir: Option<&str>) -> PathBuf {
-    match override_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(DEFAULT_CACHE_DIR),
+fn cache_root_from(
+    override_dir: Option<&str>,
+    installed: Option<PathBuf>,
+    platform: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = override_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
     }
+    installed
+        .or(platform)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_DIR))
 }
 
-/// The default database file. The directory is created on open.
+/// The platform's per-user cache directory for the app. Android has none — the bridge installs the
+/// app's files directory there before anything opens the database.
+fn platform_cache_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        // `HOME` is whatever the *shell* thinks (MSYS/WSL spellings a native process cannot open),
+        // while `LOCALAPPDATA` is the real per-user cache location.
+        return std::env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("Pipefader"));
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("Pipefader")
+            });
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
+    Some(base.join("pipefader"))
+}
+
+/// The database file. The directory is created on open.
 pub fn default_database_path() -> PathBuf {
-    cache_root().join("library").join("library.sqlite3")
+    cache_root().join("library.sqlite3")
 }
 
 #[derive(Debug)]

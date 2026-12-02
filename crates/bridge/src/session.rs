@@ -193,18 +193,35 @@ fn install_paths(paths: Option<SessionPathsDto>) -> (Option<String>, bool) {
     (config, paths.seed)
 }
 
+/// A desktop front-end supplies no paths, so the first start writes the platform's own config: that
+/// is what gives the menus a file to write into, and on Windows it also moves the engine to 48 kHz,
+/// the only rate WASAPI's shared mode opens on an ordinary laptop. A directory we cannot write to is
+/// not fatal — the session then runs on the built-in template, as it did before.
+fn seed_first_start() -> Option<String> {
+    match profile::ensure_default() {
+        Ok(Some(path)) => {
+            logging::info(format!("seed: {}", path.display()));
+            Some(path.display().to_string())
+        }
+        Ok(None) => {
+            logging::info("seed: no platform config directory; running the built-in template");
+            None
+        }
+        Err(err) => {
+            logging::error(format!("seed: {err}; running the built-in template"));
+            None
+        }
+    }
+}
+
+
 pub(crate) fn start(paths: Option<SessionPathsDto>) -> Result<(), String> {
     let (config_path, seed) = install_paths(paths);
     logging::init(app::paths::log_dir().as_deref());
     logging::info("start: requested");
-    if seed {
+    let config_path = if seed {
         if let Some(config) = app::paths::config() {
-            let seeded = if cfg!(target_os = "android") {
-                profile::seed_android(&config)
-            } else {
-                profile::seed(&config)
-            };
-            match seeded {
+            match profile::ensure(&config) {
                 Ok(map) => logging::info(format!(
                     "seed: {} (map {})",
                     config.display(),
@@ -216,7 +233,12 @@ pub(crate) fn start(paths: Option<SessionPathsDto>) -> Result<(), String> {
                 }
             }
         }
-    }
+        config_path
+    } else if config_path.is_none() {
+        seed_first_start()
+    } else {
+        config_path
+    };
 
     let mut guard = GLOBAL
         .lock()
@@ -1233,21 +1255,19 @@ fn boot(config_path: Option<String>) -> Result<Booted, String> {
     let decks = pipeline.channel_count().unwrap_or(decks).max(1);
     logging::info(format!("boot: audio ready ({decks} decks)"));
 
-    // The GUI starts from a bundle, so a relative `.cache` (the TUI's default) would land
-    // inside the app directory. Use the platform cache root unless the user overrides it.
-    let library = match gui_cache_dir() {
-        Some(dir) => match LibraryDb::open(dir.join("library.sqlite3")) {
-            Ok(db) => {
-                logging::info(format!("boot: library {}", dir.display()));
-                Some(Arc::new(db))
-            }
-            Err(err) => {
-                logging::error(format!("boot: library {}: {err}", dir.display()));
-                None
-            }
-        },
-        None => {
-            logging::error("boot: library unavailable: no cache directory");
+    // One database file for every front-end: `<cache>/library.sqlite3`, where the cache root is
+    // Android's files directory, `$PIPEFADER_CACHE`, or the platform's per-user cache directory.
+    let library_path = app::paths::library_db();
+    let library = match LibraryDb::open(&library_path) {
+        Ok(db) => {
+            logging::info(format!("boot: library {}", library_path.display()));
+            Some(Arc::new(db))
+        }
+        Err(err) => {
+            logging::error(format!(
+                "boot: library {}: {err}",
+                library_path.display()
+            ));
             None
         }
     };
@@ -1677,24 +1697,6 @@ fn attach_controllers(
     app.midi_map = sessions.first().map(|entry| entry.map.clone());
     app.controller_sessions = sessions;
     app.connect_midi(dispatcher.command_tx.clone(), &dispatcher.notices, dispatcher);
-}
-
-fn gui_cache_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = app::paths::cache() {
-        return Some(dir);
-    }
-    if let Some(dir) = std::env::var_os("PIPEFADER_CACHE").filter(|dir| !dir.is_empty()) {
-        return Some(std::path::PathBuf::from(dir));
-    }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".cache"))
-        })?;
-    Some(base.join("pipefader"))
 }
 
 fn send_event(

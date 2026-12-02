@@ -1133,19 +1133,51 @@ pub fn local_roots(kind: SourceKind) -> Vec<PathBuf> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
+    // Each vendor keeps its database where its platform's conventions put it: rekordbox writes
+    // under `%APPDATA%` on Windows and under `~/Library/Application Support` on macOS, VirtualDJ
+    // under `Documents`, and only Linux spells these as dot-directories in `$HOME`.
+    let appdata = || {
+        std::env::var_os("APPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    };
+    let documents = || home.join("Documents");
     let mut roots = match kind {
-        SourceKind::Rekordbox => vec![
-            home.join(".config/rekordbox"),
-            home.join("rekordbox"),
-            home.join("Music"),
-        ],
+        SourceKind::Rekordbox => {
+            if cfg!(windows) {
+                let mut roots = Vec::new();
+                if let Some(appdata) = appdata() {
+                    roots.push(appdata.join("rekordbox"));
+                    roots.push(appdata.join("Pioneer"));
+                }
+                roots.push(home.join("Music"));
+                roots
+            } else if cfg!(target_os = "macos") {
+                vec![
+                    home.join("Library/Application Support/Pioneer/rekordbox"),
+                    home.join("Music"),
+                ]
+            } else {
+                vec![
+                    home.join(".config/rekordbox"),
+                    home.join("rekordbox"),
+                    home.join("Music"),
+                ]
+            }
+        }
         SourceKind::Serato => vec![home.join("Music"), home.clone()],
-        _ => vec![
-            home.join(".VirtualDJ"),
-            home.join("VirtualDJ"),
-            home.join("Music"),
-            home.clone(),
-        ],
+        _ => {
+            let mut roots = Vec::new();
+            if cfg!(windows) || cfg!(target_os = "macos") {
+                roots.push(documents().join("VirtualDJ"));
+            } else {
+                roots.push(home.join(".VirtualDJ"));
+                roots.push(home.join("VirtualDJ"));
+            }
+            roots.push(home.join("Music"));
+            roots.push(home.clone());
+            roots
+        }
     };
     roots.dedup();
     roots

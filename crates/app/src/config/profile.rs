@@ -287,10 +287,10 @@ pub fn load_or_create(explicit: Option<&str>) -> Result<Config, String> {
     }
 }
 
-/// The shipped template adjusted for a phone: 48 kHz is what AAudio usually opens, and a stereo
-/// device cannot take the cue pair `[2,3]`. One master output keeps the mixer from disabling both
-/// destinations when the device only offers two channels or 48 kHz.
-fn android_template() -> Result<String, String> {
+/// The shipped template adjusted for a two-channel device at 48 kHz: what a phone's AAudio and a
+/// Windows laptop's WASAPI shared mode actually open. A stereo device cannot take the cue pair
+/// `[2,3]`, and leaving it in would make the mixer disable both destinations.
+fn stereo_48k_template() -> Result<String, String> {
     let mut doc: DocumentMut = template()
         .parse()
         .map_err(|err| format!("built-in template: {err}"))?;
@@ -340,11 +340,37 @@ pub fn seed(config: &Path) -> Result<PathBuf, String> {
     seed_with(config, template())
 }
 
-/// The Android first-start copy. Existing configs are never rewritten, so a device that already
-/// has the desktop template keeps it until the file is deleted.
-pub fn seed_android(config: &Path) -> Result<PathBuf, String> {
-    let text = android_template()?;
+/// The first-start copy for a front-end whose output is one stereo pair at 48 kHz: Android's
+/// `filesDir`, and the Windows desktop, where WASAPI's shared mode only opens the system mix format
+/// and the template's 44.1 kHz would disable every output. Existing configs are never rewritten, so
+/// a device that already has the desktop template keeps it until the file is deleted.
+pub fn seed_device(config: &Path) -> Result<PathBuf, String> {
+    let text = stereo_48k_template()?;
     seed_with(config, &text)
+}
+
+/// Materialises `config` and the sibling map when the file is missing, picking the variant the
+/// platform's output can actually open. Both front-ends start their session through this, so the
+/// TUI and the GUI write the same file on the same platform.
+pub fn ensure(config: &Path) -> Result<PathBuf, String> {
+    // AAudio and WASAPI's shared mode both open one stereo pair at 48 kHz and neither can take the
+    // template's cue pair `[2,3]`; a desktop with a resampling layer keeps the shipped template.
+    if cfg!(any(windows, target_os = "android")) {
+        seed_device(config)
+    } else {
+        seed(config)
+    }
+}
+
+/// The first start of a front-end that runs the platform default: writes it when missing and
+/// returns the file to run with. `None` means the platform has no config directory at all, which is
+/// when the session runs on the built-in template instead.
+pub fn ensure_default() -> Result<Option<PathBuf>, String> {
+    let Some(path) = default_path() else {
+        return Ok(None);
+    };
+    ensure(&path)?;
+    Ok(Some(path))
 }
 
 fn seed_with(config: &Path, text: &str) -> Result<PathBuf, String> {
@@ -864,15 +890,40 @@ mod tests {
     }
 
     #[test]
-    fn android_seed_uses_48k_and_a_single_master() {
-        let dir = temp("seed-android");
+    fn device_seed_uses_48k_and_a_single_master() {
+        let dir = temp("seed-device");
         let _ = std::fs::remove_dir_all(&dir);
         let config = dir.join("pipefader").join("config.toml");
-        seed_android(&config).expect("seeds");
+        seed_device(&config).expect("seeds");
         let cfg = load_user(config).expect("parses the seeded config");
         assert_eq!(cfg.live.audio.sample_rate, 48_000);
         assert_eq!(cfg.mixer.outputs.len(), 1);
         assert_eq!(cfg.mixer.outputs[0].role, audio::OutputRole::Master);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_picks_the_platform_template_and_never_rewrites() {
+        let dir = temp("ensure");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = dir.join("pipefader").join("config.toml");
+        let map = ensure(&config).expect("ensures");
+        assert!(config.is_file());
+        assert_eq!(map, dir.join("pipefader").join("mapping.toml"));
+        let cfg = load_user(config.clone()).expect("parses the seeded config");
+        if cfg!(any(windows, target_os = "android")) {
+            assert_eq!(cfg.live.audio.sample_rate, 48_000);
+            assert_eq!(cfg.mixer.outputs.len(), 1);
+            assert_eq!(cfg.mixer.outputs[0].role, audio::OutputRole::Master);
+        } else {
+            assert_eq!(cfg.live.audio.sample_rate, 44_100);
+            assert_eq!(cfg.mixer.outputs.len(), 2);
+        }
+
+        let edited = "[mixer]\n";
+        std::fs::write(&config, edited).unwrap();
+        ensure(&config).expect("ensures again");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

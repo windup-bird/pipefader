@@ -1,5 +1,7 @@
 # UI
 
+Flutter GUI 的视觉和布局规范。代码结构、状态和桥在 `.agent/flutter.md`，TUI 的绘制约束在 `.agent/architecture.md` 的 TUI 一节。
+
 ## 风格
 
 系统字体，不打包字体文件；字号、字距只从 `core/theme.dart` 的 `Ty` 取。正文和标签不做宽字距，只有小号 section label 保留；数字用 tabular figures，但不再靠字距模拟等宽。颜色、间距、圆角仍只从 `T` 取，封面之外不出现圆角。
