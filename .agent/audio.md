@@ -18,6 +18,8 @@
 
 后端一律走 cpal：Linux 是 ALSA，Windows 是 WASAPI，Android 是 oboe（依赖 `ndk-context`，由 MainActivity 的 `nativeInit` 填好；填不上时 producer 线程会在回报前 panic，表现就是 `the audio thread exited before reporting`）。
 
+延迟的现状、和 Serato / djay / Mixxx 的结构对比、分阶段的迁移顺序见 `latency.md`。
+
 ## 拓扑变更
 
 桌面改 `[[mixer.output]]` 之后由后端即时 reload。Android 不在 producer 线程上开关 stream（oboe 会卡音频回调），所以只写配置，backend 在 `MenuStateDto.restart_required` 里标出来，关菜单时弹确认走 PendingIntent 重启；采样率、keylock block、stems provider 这类需要新进程的项走同一条确认。
