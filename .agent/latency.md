@@ -52,6 +52,14 @@ Stage 3 才上 Mixxx 模型：clock-ref 设备在回调里跑 `Mixer::process`�
 
 下一步是把 mixer 真正搬进回调的那些边角补完：`Engine` 交还（refresh/reload 不用重启）、副设备 FIFO、`Engine::fill` 里 `BLOCK_SIZE` 之外的块长（现在是按 256 帧渲染再切给任意长度，够用但多一层拷贝）。
 
-Stage 4 是驱动层和采集：WASAPI exclusive、PipeWire 后端、AAudio 低延迟路径，以及和输出同钟的输入路径，这是 DVS 的前提。
+Stage 4 是驱动层和采集，三件都不在当前环境里可验证，所以先写清卡点：
+
+WASAPI exclusive 是这里面唯一能在本机（Windows + Realtek）做和量的：cpal 0.15 只走 shared mode，要 exclusive 就得自己开 `IAudioClient`（`AUDCLNT_SHAREMODE_EXCLUSIVE` + `EVENTCALLBACK` + 设备支持的 WAVEFORMATEXTENSIBLE），再用一个事件线程按 `GetCurrentPadding`/`Render` 喂数据。验收方式：`output list` 的 `lat` 要落到 `device_buffer_frames / 采样率`（256 帧 ≈ 5.3ms），播放头实时推进，两个 deck + keylock 不掉拍。shared mode 现在报的 10ms 是 cpal 估算的端点延迟，exclusive 之后自己要按“已排队帧数 / 采样率”算，这个数才有意义。
+
+Linux 的 S4 不是代码而是选择：`resolve_device` 现在听 cpal 的，默认设备基本都是 `default`（dmix/plug），拿不到固定 buffer，`device_buffer_frames` 会被忽略。要么在 `[mixer.output] device` 里显式写 `hw:`/`plughw:`（PipeWire 环境写 `pipewire` 并让 quantum = 目标值），要么改 `resolve_device` 的默认优先级——后者得在真机上验证，否则换卡就开不出声。PipeWire 原生后端 cpal 没有，得自己实现，先不做。
+
+AAudio 低延迟路径卡在 cpal 的 oboe 后端没设 `PerformanceMode::LowLatency`：要改就得 vendor 一份 cpal（和 `vendor/signalsmith-stretch` 一样），而 Android 的 Rust 构建目前卡在 vendored OpenSSL 需要 MSYS2 perl（见 `dev-windows.md`），所以这条路在环境修好之前无法验收。
+
+采集（DVS 的前提）也是一样：`cpal` 能开输入流，但“输入和输出同钟”要先把输入挂到同一个 clock-ref 上，而时间码解码、相位对齐、按键位偏移校正都是单独的活，没有控制器在手就是写死代码。等真机接上再动。
 
 每一步都用 underruns 计数和环水位验收，别拿听感当唯一标准。
