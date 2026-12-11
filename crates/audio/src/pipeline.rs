@@ -14,7 +14,9 @@
 //!
 //! Pacing has two sources of truth, in this order: free space in the output rings (a callback draining
 //! at the hardware rate is the only honest metronome, and producing into a full ring drops samples)
-//! and, with no device attached, the wall clock. Sleeping a hair under a block's duration in both
+//! and, with no device attached, the wall clock. A destination also has a *water level* when the live
+//! config sets one: the producer then stops at that fill instead of filling the ring, which is what
+//! takes the ring's capacity out of the latency. Sleeping a hair under a block's duration in both
 //! cases is what keeps two playheads locked to real time instead of drifting while a buffer has slack.
 
 use std::sync::mpsc;
@@ -40,6 +42,8 @@ pub struct AudioTuning {
     pub prefill_frames: usize,
     /// Device buffer in frames, or `None` for the backend's own default.
     pub device_buffer_frames: Option<usize>,
+    /// Frames of audio the rings are kept at, or `None` to fill them to capacity.
+    pub target_frames: Option<usize>,
     /// Keylock STFT window, read from `live.toml` at startup.
     pub keylock: KeylockSettings,
 }
@@ -50,6 +54,7 @@ impl From<AudioTuning> for crate::mixer::OutputTuning {
             ring_frames: tuning.ring_frames,
             prefill_frames: tuning.prefill_frames,
             device_buffer_frames: tuning.device_buffer_frames,
+            target_frames: tuning.target_frames,
         }
     }
 }
@@ -120,6 +125,11 @@ pub struct Meters {
     pub deck_peaks: Vec<f32>,
     /// Every channel's fader positions and trim, in channel order.
     pub channels: Vec<ChannelLevels>,
+    /// Measured output latency in frames: the worst live destination's ring fill plus its device
+    /// playback delay (see [`Output::latency_frames`](crate::mixer::Output::latency_frames)). `0`
+    /// while nothing is live or no callback has reported a timestamp yet — a front-end should then
+    /// fall back to the configured buffer rather than show zero.
+    pub latency_frames: usize,
 }
 
 /// One channel's performance controls, as the mixer holds them. Positions are the same
@@ -201,6 +211,22 @@ impl AudioPipeline {
         let producer = std::thread::Builder::new()
             .name("pipefader-producer".into())
             .spawn(move || {
+                // Before anything else: this thread is the only one that can be late, and being late
+                // is silence in the middle of the mix. Held for the thread's whole life, so the
+                // priority is handed back when it ends.
+                let _priority = match crate::rt::promote_current_thread() {
+                    Ok(priority) => {
+                        eprintln!("[audio] producer thread: {}", priority.label());
+                        Some(priority)
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "[audio] producer thread: no real-time priority ({reason}); the ring has \
+                             to be deep enough to absorb scheduler jitter"
+                        );
+                        None
+                    }
+                };
                 let mut mixer = match Mixer::with_tuning(thread_cfg, sample_rate, tuning.into()) {
                     Ok(mixer) => mixer,
                     Err(err) => {
@@ -344,9 +370,14 @@ impl AudioPipeline {
             }
 
             // Backpressure from the devices, not from a clock: with a live output the callback drains
-            // at the hardware rate, so producing only when a whole block fits keeps the transport
-            // locked to real time. With no output there is no consumer, and only the sleep paces.
-            if !mixer.outputs().has_room(BLOCK_SIZE) {
+            // at the hardware rate, so producing only while every destination has room for a block
+            // keeps the transport locked to real time. With no output there is no consumer, and only
+            // the sleep paces.
+            //
+            // "Room for a block" is the floor; a configured water level is the ceiling on top of it.
+            // Waiting for a *whole* ring to empty is what made the latency the ring's capacity, so
+            // with `target_frames` set the producer stops at the level instead.
+            if !mixer.outputs().needs_block(BLOCK_SIZE) {
                 sleep_until_next(started, pace);
                 continue;
             }
@@ -357,8 +388,9 @@ impl AudioPipeline {
             mixer.process(&ctx);
             // A device that asked for a bigger chunk than our ring holds underruns on every
             // callback (the mix crawls, padded with silence). The callback records its size; growing
-            // the ring is a one-off reopen, and a no-op once it fits.
-            mixer.widen_output_rings();
+            // the ring is a one-off reopen, and a no-op once it fits. The same pass raises a water
+            // level the device's callback would starve under.
+            mixer.tune_outputs();
             sleep_until_next(started, pace);
         }
     }
@@ -413,6 +445,9 @@ fn drain_queries(mixer: &mut Mixer, rx: &Receiver<(Query, Sender<QueryResponse>)
                         }
                     })
                     .collect(),
+                // Measured, not configured: a front-end showing this is showing what the device
+                // last reported, which is the whole point of the latency work.
+                latency_frames: mixer.outputs().latency_frames(),
             }),
         };
         // A dropped receiver means the caller gave up; not an error here.

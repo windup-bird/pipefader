@@ -282,6 +282,20 @@ fn render_top(frame: &mut Frame, area: Rect, app: &App, hits: &mut Vec<(Rect, Hi
         .as_ref()
         .is_some_and(|meters| meters.master_reduction_db < LIMITING_DB);
     let ring_ms = app.ring_frames as f64 * 1000.0 / f64::from(app.sample_rate);
+    // Latency as the device measured it (ring fill + its own playback delay), not as configured:
+    // the ring the engine was built with is only an upper bound on what a device callback forces it
+    // to. Before the first callback there is nothing measured, so the configured ring is shown and
+    // labelled as such rather than being passed off as a latency.
+    let latency_ms = app
+        .meters
+        .as_ref()
+        .map(|meters| meters.latency_frames)
+        .filter(|frames| *frames > 0)
+        .map(|frames| frames as f64 * 1000.0 / f64::from(app.sample_rate.max(1)));
+    let latency_field = match latency_ms {
+        Some(ms) => format!(" lat {ms:.0}ms "),
+        None => format!(" ring {ring_ms:.0}ms "),
+    };
     let theme = app.theme;
     let out_color = if limiting { theme.error } else { theme.text };
 
@@ -311,7 +325,7 @@ fn render_top(frame: &mut Frame, area: Rect, app: &App, hits: &mut Vec<(Rect, Hi
             format!(" ui {:.1}ms {:.0}fps ", app.ui_draw_ms, app.ui_fps),
             theme.text,
         ),
-        (format!(" ring {ring_ms:.0}ms "), theme.text),
+        (latency_field, theme.text),
     ];
     let button = " ⚙ settings ";
     let button_w = width(button) as u16;
@@ -2423,6 +2437,7 @@ mod tests {
             master_reduction_db: 0.0,
             overruns: 0,
             deck_peaks: vec![0.2, 0.1],
+            latency_frames: 0,
             channels: vec![
                 ChannelLevels {
                     flow: 0.0,
@@ -2455,6 +2470,7 @@ mod tests {
             master_reduction_db: 0.0,
             overruns: 0,
             deck_peaks: vec![0.2, 0.1, 0.1, 0.2],
+            latency_frames: 0,
             channels: vec![
                 ChannelLevels {
                     flow: 0.0,
@@ -2915,6 +2931,7 @@ mod tests {
             master_reduction_db: 0.0,
             overruns: 0,
             deck_peaks: vec![deck_one, deck_two],
+            latency_frames: 0,
             channels: vec![
                 ChannelLevels {
                     // Both faders at the bottom, so a lit column can only be a meter.
@@ -3535,5 +3552,25 @@ mod tests {
             let buffer = render_at(&mut app, width, height);
             assert!(row_text(&buffer, 0).contains("PIPEFADER"));
         }
+    }
+
+    /// The top bar shows the latency a device measured, and falls back to the configured ring under
+    /// its own label when nothing has been measured. The two must never look like the same reading:
+    /// the ring is a capacity, the latency is what the operator hears.
+    #[test]
+    fn the_top_bar_shows_measured_latency_rather_than_the_configured_ring() {
+        let mut app = test_app();
+        app.sample_rate = 48_000;
+        app.ring_frames = 1024;
+        // 768 frames at 48 kHz is 16 ms; the 1024-frame ring would have read 21 ms.
+        app.meters.as_mut().unwrap().latency_frames = 768;
+        let top = row_text(&render_at(&mut app, 160, 24), 0);
+        assert!(top.contains("lat 16ms"), "{top}");
+        assert!(!top.contains("ring "), "{top}");
+
+        app.meters.as_mut().unwrap().latency_frames = 0;
+        let top = row_text(&render_at(&mut app, 160, 24), 0);
+        assert!(top.contains("ring 21ms"), "{top}");
+        assert!(!top.contains("lat "), "{top}");
     }
 }

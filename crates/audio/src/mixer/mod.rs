@@ -284,6 +284,37 @@ impl Mixer {
         Some(ring)
     }
 
+    /// Applies what the devices have taught the engine about themselves: a ring its callback does
+    /// not fit in is grown, and a water level the device proves too thin is raised.
+    ///
+    /// Called between blocks by the producer loop. Both adjustments are one-off — a dropped stream,
+    /// a number — so the steady state costs a handful of atomic reads. The line is printed once, at
+    /// the moment of the change: this is the only place that knows both the device and the reason,
+    /// and a water level silently raised would look like a config that does not work.
+    pub fn tune_outputs(&mut self) {
+        self.widen_output_rings();
+        for index in 0..self.outputs.len() {
+            let Some(output) = self.outputs.get_mut(index) else {
+                continue;
+            };
+            let Some((target, reason)) = output.tune_target(self.block_frames) else {
+                continue;
+            };
+            eprintln!(
+                "[audio] {}: raising the ring's water level to {target} frames ({:.0} ms): {reason}",
+                output.name,
+                target as f64 * 1000.0 / f64::from(self.sample_rate.max(1)),
+            );
+            // Kept in the tuning, so a `refresh` or a ring reopen comes back at the level the device
+            // asked for instead of climbing to it again one callback at a time.
+            self.tuning.target_frames = Some(
+                self.tuning
+                    .target_frames
+                    .map_or(target, |configured| configured.max(target)),
+            );
+        }
+    }
+
     /// The topology this mixer was built from.
     pub fn config(&self) -> &MixerConfig {
         &self.config

@@ -161,12 +161,14 @@ dependencies = [
  "arc-swap",
  "cpal",
  "crossbeam-channel",
+ "libc",
  "media",
  "protocol",
  "rtrb",
  "serde",
  "signalsmith-stretch",
  "toml",
+ "windows 0.54.0",
 ]
 
 [[package]]

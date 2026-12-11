@@ -19,6 +19,7 @@ pub mod fx;
 pub mod mixer;
 pub mod pipeline;
 pub mod ringbuf;
+mod rt;
 pub mod sync;
 
 // The engine's public surface: the core types it trades in, plus its own runtime types.

@@ -106,9 +106,11 @@ pub fn format_response(response: &CommandResponse, sample_rate: u32) -> Vec<LogL
             out
         }
         CommandResponse::FxState { .. } => Vec::new(),
-        CommandResponse::Outputs(outputs) => {
-            outputs.iter().map(output_line).map(LogLine::info).collect()
-        }
+        CommandResponse::Outputs(outputs) => outputs
+            .iter()
+            .map(|status| output_line(status, sample_rate))
+            .map(LogLine::info)
+            .collect(),
         CommandResponse::Ok => Vec::new(),
         CommandResponse::Error(message) => vec![LogLine::error(message.clone())],
     }
@@ -118,7 +120,12 @@ pub fn format_response(response: &CommandResponse, sample_rate: u32) -> Vec<LogL
 ///
 /// The state word is the load-bearing part — `missing` says "plug it in and `output refresh`",
 /// `disabled` says "this device will not take the engine's rate".
-fn output_line(status: &OutputStatus) -> String {
+///
+/// A live destination also reports the latency it was measured at, in milliseconds, with the ring
+/// behind it: `fill` is what is queued between the mixer and the device, `ring` is the capacity the
+/// device's callback forced (which is not always the configured value). `--` means "live, but no
+/// callback has reported a timestamp yet".
+fn output_line(status: &OutputStatus, sample_rate: u32) -> String {
     let device = status.device.as_deref().unwrap_or("-");
     let route = if status.channels == (0, 1) {
         String::new()
@@ -133,8 +140,24 @@ fn output_line(status: &OutputStatus) -> String {
     } else {
         String::new()
     };
+    let latency = if status.state.is_live() {
+        let measured = if status.latency_frames > 0 {
+            format!(
+                "{:.1}ms",
+                status.latency_frames as f64 * 1000.0 / f64::from(sample_rate.max(1))
+            )
+        } else {
+            "--".to_owned()
+        };
+        format!(
+            "  lat {measured}  ring {} fill {}",
+            status.ring_frames, status.fill_frames
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "output {:<12} {:<6} {:<8} {device}{route}{padding}",
+        "output {:<12} {:<6} {:<8} {device}{route}{latency}{padding}",
         status.name,
         status.role.name(),
         status.state.label()
@@ -491,11 +514,8 @@ pub fn time(frames: u64, sample_rate: u32) -> String {
 mod tests {
     use protocol::{OutputRole, OutputState};
 
-    /// The output line carries the three things a user needs: what it is, where it is bound, and
-    /// whether it is audible.
-    #[test]
-    fn an_output_line_names_state_role_and_device() {
-        let status = |state, device: Option<&str>, channels| OutputStatus {
+    fn status(state: OutputState, device: Option<&str>, channels: (u16, u16)) -> OutputStatus {
+        OutputStatus {
             name: "cans".into(),
             role: OutputRole::Cue,
             state,
@@ -506,25 +526,55 @@ mod tests {
             overruns: 0,
             starved: 0,
             padded: 0,
-        };
-        let live = output_line(&status(OutputState::Live, Some("USB Headset"), (0, 1)));
+            ring_frames: 0,
+            fill_frames: 0,
+            latency_frames: 0,
+        }
+    }
+
+    /// The output line carries the three things a user needs: what it is, where it is bound, and
+    /// whether it is audible.
+    #[test]
+    fn an_output_line_names_state_role_and_device() {
+        let live = output_line(&status(OutputState::Live, Some("USB Headset"), (0, 1)), 48_000);
         assert!(live.contains("cans") && live.contains("cue") && live.contains("live"));
         assert!(live.contains("USB Headset"));
         // A missing device has nothing to name, and says so rather than leaving a gap that reads
         // like a bug.
-        let missing = output_line(&status(OutputState::Missing, None, (0, 1)));
+        let missing = output_line(&status(OutputState::Missing, None, (0, 1)), 48_000);
         assert!(missing.contains("missing") && missing.contains('-'));
         // A non-default channel pair is worth showing; (0,1) is not.
-        assert!(output_line(&status(OutputState::Live, Some("x"), (2, 3))).contains("ch 2-3"));
+        assert!(
+            output_line(&status(OutputState::Live, Some("x"), (2, 3)), 48_000).contains("ch 2-3")
+        );
         assert!(!live.contains("ch 0-1"));
         // Underruns are the difference between "live" and "audible": a starved callback is silence
         // in the middle of the mix, so it belongs on the line.
         let mut starving = status(OutputState::Live, Some("x"), (0, 1));
         starving.starved = 3;
         starving.padded = 1536;
-        let line = output_line(&starving);
+        let line = output_line(&starving, 48_000);
         assert!(line.contains("underruns 3"), "{line}");
         assert!(line.contains("1536 samples"), "{line}");
+    }
+
+    /// A live destination reports the latency it was *measured* at, together with the ring that
+    /// produced it — never the configured buffer, which a device callback may have made the engine
+    /// grow. Nothing measured is reported as `--` rather than as zero.
+    #[test]
+    fn a_live_output_line_reports_the_measured_latency() {
+        let mut live = status(OutputState::Live, Some("USB Headset"), (0, 1));
+        live.ring_frames = 1024;
+        live.fill_frames = 512;
+        live.latency_frames = 768;
+        let line = output_line(&live, 48_000);
+        assert!(line.contains("lat 16.0ms"), "{line}");
+        assert!(line.contains("ring 1024") && line.contains("fill 512"), "{line}");
+
+        live.latency_frames = 0;
+        assert!(output_line(&live, 48_000).contains("lat --"));
+        // A destination that feeds no device has no latency to report at all.
+        assert!(!output_line(&status(OutputState::Missing, None, (0, 1)), 48_000).contains("lat"));
     }
 
     use super::*;

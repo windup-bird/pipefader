@@ -80,6 +80,17 @@ pub struct OutputStatus {
     /// frames than the ring held, so part of every callback is silence.
     pub starved: u64,
     pub padded: u64,
+    /// The ring this destination was actually built with, in frames. Not the configured
+    /// `ring_frames`: a device whose callback claims more than the ring holds makes the engine grow
+    /// it once, and a report of the configured value would then be a lie.
+    pub ring_frames: usize,
+    /// Audio waiting in that ring for the device, in frames, as of this report.
+    pub fill_frames: usize,
+    /// What a sample handed over *now* would be heard after, in frames: [`Self::fill_frames`] plus
+    /// the device's own playback delay, which is measured from the callback's timestamps rather than
+    /// assumed. `0` when nothing has been measured yet (a sink, or no callback since the stream
+    /// started).
+    pub latency_frames: usize,
 }
 
 /// A command addressed to the mixer's output set rather than to a signal path.

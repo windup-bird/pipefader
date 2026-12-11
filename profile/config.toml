@@ -96,6 +96,10 @@ channels = [2, 3]
 # Machine settings. Omitted keys take the built-in defaults.
 # [live.audio]
 # sample_rate = 44100
+# ring_frames = 4096          # capacity: the most one device callback may take in one go
+# target_frames = 1024        # the fill the producer stops at — this is the latency you hear
+# prefill_frames = 2048       # silence pushed in before the stream starts
+# device_buffer_frames = 512  # the backend's own buffer; omitted = its default (ALSA: 100 ms)
 # [live.keylock]
 # block = 2048
 # [live.stems]

@@ -2,19 +2,27 @@
 
 ## 现状
 
-延迟是三段相加。生产者线程按 0.9 个 block 的节奏循环，只在“所有输出环都能放下一整个 block”时渲染（`pipeline.rs:349`，`output.rs:1031` 的 `has_room`），这是个填满为止的控制器，稳态下每个环都停在 `capacity - 256 .. capacity`，所以听到的是环容量本身（`live.rs:18`，4096 帧 = 93ms @44.1k / 85ms @48k），不是 `prefill_frames` 那 46ms；prefill 只是启播时垫的静音，半秒内就被填平。
+延迟是三段相加。生产者线程按 0.9 个 block 的节奏循环，渲染的门是 `outputs().needs_block(BLOCK_SIZE)`（`pipeline.rs:354`，`output.rs` 的 `below_watermark`）：既要放得下一整个 block，也要环里还不到水位。没配 `target_frames` 时第二问恒真，也就是历史上那个“填满为止”，稳态下每个环停在 `capacity - 256 .. capacity`，听到的是环容量本身（`live.rs:18`，4096 帧 = 93ms @44.1k / 85ms @48k），不是 `prefill_frames` 那 46ms。
 
-环后面还有设备 buffer：`device_buffer_frames` 默认 `None`（`output.rs:47`），cpal 0.15 的 ALSA 在默认档写死 25ms period / 100ms buffer，于是 Linux 上再加 100ms。`widen_output_rings`（`mixer/mod.rs:230`）还会在 ALSA 首回调索要整块 `avail`（默认档 4410 帧）时把环永久撑到 `wanted + 4*block`（5434 帧）且不再缩回，TUI 顶栏的 `ring 93ms` 读的是配置值，不一定是实际值（`tui/view.rs:284`）。
+配了 `[live.audio] target_frames` 就换成“到水位就停”：容量还是 `ring_frames`（只要装得下一次设备回调），听得见的只是水位加设备 buffer。水位不能低于“一次回调 + 两个 block”，设备真实回调尺寸是运行时学的（`Output::tune_target`，从首回调的整块大小和稳态最大回调取大者），比配置值高就自动抬水位并打一行日志。之后还有一条兜底：真补了静音就再抬一个 block（一次一个，不直接跳满），所以填小了的表现是日志里一句话加延迟慢慢爬，而不是稳态爆音。
 
-合计 Linux 默认约 190–220ms，Windows/Android 也有 85ms 的环地板，keylock 再叠 46ms 的 STFT 读前量（`live.rs:33`）。没有任何一处把实测延迟发回前端，播放头和波形永远比声音提前一个环。
+生产者线程现在要实时优先级（`rt.rs`）：Windows 走 MMCSS 的 Pro Audio（`AvSetMmThreadCharacteristicsW` + `AVRT_PRIORITY_CRITICAL`），拿不到就退回 time-critical，和 cpal 给回调线程的档位一致；Linux/Android 走 `SCHED_FIFO 80`，没权限就只打一行日志（`chrt -f 80 pipefader` 也能达到同样效果）。注意它治的是“线程被系统晾住”，治不了“水位比设备端点 buffer 还浅”。
+
+环后面还有设备 buffer：`device_buffer_frames` 默认 `None`（`output.rs`），cpal 0.15 的 ALSA 在默认档写死 25ms period / 100ms buffer（`set_hw_params_from_format`），于是 Linux 上再加 100ms。`widen_output_rings`（`mixer/mod.rs:230`）只在稳态回调装不下时才把环撑到 `wanted + 4*block`：首回调索要的整块 `avail`（默认档 4410 帧）不再计入环容量（`CallbackStats::record` 跳过第一次），否则环一开就永久停在设备整块 buffer 上；那一块现在只用来算水位。
+
+合计 Linux 默认约 190–220ms，Windows/Android 也有 85ms 的环地板，keylock 再叠 46ms 的 STFT 读前量（`live.rs:33`）。播放头和波形仍然比声音提前一个环：实测值有了，但还没人按它回退。
+
+零补静的代价在 Windows/WASAPI shared 上量过一次（48k、`device_buffer_frames = 512`、跑满 60–90 秒）：水位 4096（等于填满）中位 84ms、补静音 0；水位 2080 中位 51ms、90 秒 0 次；水位 1024 中位 21ms、一分钟 1 次 64–448 个样本（1–9ms 静音）。也就是说“一次都不补”的天花板在这台机器上是 ~51ms，因为 shared mode 的端点 buffer 本身就有 ~2000 帧（42ms），回调随时可能一次要这么多。想要 20ms 又不补静音，就得让混音直接算进回调（Stage 3），失败形态从“环被抽干”变成真正的 xrun；再要更低则是 WASAPI exclusive（Stage 4）。
+
+实测已经有了，走的是设备自己的时间戳：cpal 的 `OutputCallbackInfo::timestamp()` 给 `callback` 和 `playback` 两个 instant，三个后端都填（ALSA 用 `playback = callback + delay()`，是硬的；WASAPI 按端点 buffer 的剩余空间换算，cpal 源码里自己标了 TODO 说这是估算；oboe 用 `getTimestamp`）。回调里算出的 playback 延迟记进 `CallbackStats`（`output.rs`），加上生产者侧能读到的环水位就是“现在交进去的样本多久之后出声”。`OutputStatus` 因此有 `ring_frames`（实际容量，含被撑大的）、`fill_frames`、`latency_frames`，`Meters` 有全输出的 `latency_frames`（取最差的一条）。`output list` 打 `lat 12.3ms ring 1024 fill 384`，TUI 顶栏有实测就显示 `lat`，没有才退回带 `ring` 标签的配置值。还没量到的是“混音到交进环”那一段（一个 block 量级）和 keylock 的读前量，Windows 上那个数也别当几位有效数字用。启播前那段补静音不算 underrun（`CallbackStats::padded` 等生产者写进第一块之后才开始数）。
 
 ## 结构上的问题
 
-延迟在 pipefader 这里是结构属性：DSP 跑在生产者线程、由一个永远灌满的环喂设备，等价于“离线渲染 + 声卡”，延迟被环容量钉死，调参只能改钉子的高度。
+延迟仍然是结构属性：DSP 跑在生产者的实时线程、由环喂设备，等价于“离线渲染 + 声卡”。水位加上实时优先级把“环容量”换成了“水位 + 设备端点 buffer”，剩下的天花板就是这个端点 buffer——环要不补静音就得比它深。要越过这条线只能让混音算进回调，也就是 Stage 3。
 
-多输出没有共同时钟：`has_room` 要求所有输出都有空间，最慢的设备决定生产节奏，快的那侧迟早被抽空；一个 4 通道声卡的 main/cue 被拆成两条 stream、两个环、两次启动，既不共用时钟也没有对齐手段。Mixxx 用一个 clock-ref 设备加 FIFO 漂移补偿解决的正是这件事。
+多输出没有共同时钟：`needs_block` 要求所有输出都要下一个 block，最慢的设备决定生产节奏，快的那侧迟早被抽空；一个 4 通道声卡的 main/cue 被拆成两条 stream、两个环、两次启动，既不共用时钟也没有对齐手段。Mixxx 用一个 clock-ref 设备加 FIFO 漂移补偿解决的正是这件事。
 
-生产者线程是普通优先级（`pipeline.rs:201`），没有 SCHED_FIFO / MMCSS / AAudio 高优先级，只能拿大环吸收调度抖动，这是环必须大的直接原因。另外 `BLOCK_SIZE = 256`（`lib.rs:50`）是“控制到出声”的量化粒度，44.1k 下 5.8ms，比 Serato 的整个 buffer 还大，想进 5ms 以内必须缩块；引擎也没有采集路径，DVS 这种输入输出同钟的东西现在无处安放。
+生产者线程是普通优先级（`pipeline.rs:207`），没有 SCHED_FIFO / MMCSS / AAudio 高优先级，只能拿大环吸收调度抖动，这是环必须大的直接原因。另外 `BLOCK_SIZE = 256`（`lib.rs:50`）是“控制到出声”的量化粒度，44.1k 下 5.8ms，比 Serato 的整个 buffer 还大，想进 5ms 以内必须缩块；引擎也没有采集路径，DVS 这种输入输出同钟的东西现在无处安放。
 
 ## 外部参照
 
@@ -26,14 +34,16 @@ Mixxx 是 callback 渲染的参照：clock-ref 设备的 PortAudio 回调直接�
 
 ## 迁移顺序
 
-Stage 0 只改配置，不动代码：`[live.audio] ring_frames = 1024`、`device_buffer_frames = 512`，用 `output list` 的 underruns（`response.rs:128`）验证是否开始补静音，48k 下约 32ms。
+Stage 0 只改配置：`[live.audio] target_frames = 1024`、`device_buffer_frames = 512`，用 `output list` 的 `lat`/`fill`/underruns 验证。`target_frames` 是这次新加的键，`ring_frames` 留在默认 4096 当容量就够了。仓库里的 `profile/config.toml` 就是首启模板，改它等于改所有新装的默认值，先只在自己机器的 config 里试。
 
-Stage 1 动后端结构：一个物理设备开一条 stream、按 `channels` 在回调里分流，消灭第二环和启动偏移；`OutputTuning` 把 period 和 buffer 分开（现在 cpal 的 `BufferSize::Fixed(v)` 固定成 period = v/4，回调还一次拿到整个 avail）；Linux 默认别走 `default`（dmix/plug 拿不到固定 buffer），优先 `hw:` 或 PipeWire 强制 quantum；把实测延迟和环水位发回前端，播放头和波形按它回退。落点是 `mixer/output.rs` 的建流部分、`mixer/config.rs` 的输出分组和 `mixer/mod.rs` 的 `Outputs`。
+已经这么量过一次（Windows/WASAPI、48k、`device_buffer_frames = 512`）：不配 `target_frames` 时 `fill` 一路上涨到 3296–3648、`lat` 78.7–86.0ms；配 1024 之后 `fill` 在 288–864 之间摆、`lat` 16.0–28.0ms，同一个二进制、同一个设备。Windows shared mode 的有效 period 就是 ~1056 帧（22ms），`Fixed(512)` 会被夹上去，所以这台机器上水位低于 1312 帧会偶尔补 64–384 个样本；Linux 那边回调尺寸稳定，`raise_target_for_callback` 会自动抬到“回调 + 一个 block”。看 underruns 是不是在长，长了就是水位比设备一次回调还浅。
 
-Stage 2 是保留生产者线程的折中：`has_room` 换成“低于目标水位才生产”，`ring_frames` 退回抖动余量语义，生产者线程提实时优先级，延迟落到 2–4 个 block。落点 `pipeline.rs`、`output.rs`、`live.rs`。
+Stage 1 动后端结构：一个物理设备开一条 stream、按 `channels` 在回调里分流，消灭第二环和启动偏移；Linux 默认别走 `default`（dmix/plug 拿不到固定 buffer），优先 `hw:` 或 PipeWire 强制 quantum；播放头和波形按实测延迟回退（上报已经做了）。device buffer 只能在 `BufferSize::Fixed(v)` 这一档上调：cpal 的 ALSA 后端把 period 固定成 v/4，WASAPI 是 buffer duration，oboe 是 capacity，想单独指定 period 只能自己开平台流，那是 Stage 4 的事。落点是 `mixer/output.rs` 的建流部分、`mixer/config.rs` 的输出分组和 `mixer/mod.rs` 的 `Outputs`。
+
+Stage 2 做完了：`target_frames` 水位、`needs_block` 的门、水位自学习、生产者线程实时优先级（`rt.rs`）。剩下的天花板不是这一段能解决的——端点的 buffer 比水位深，环就得补静音。落点 `pipeline.rs`、`output.rs`、`live.rs`、`rt.rs`。
 
 Stage 3 才上 Mixxx 模型：clock-ref 设备在回调里跑 `Mixer::process`，生产者线程降级成准备线程（`Deck::new`、解码、分析留在外面，deck 通过无锁槽交接，旧 Arc 回传给准备线程释放），副设备用 2–3 chunk FIFO 加漂移补偿，延迟落到设备 period（2.9–5ms）。
 
 Stage 4 是驱动层和采集：WASAPI exclusive、PipeWire 后端、AAudio 低延迟路径，以及和输出同钟的输入路径，这是 DVS 的前提。
 
-Stage 0 之后每一步都用 underruns 计数和环水位验收，别拿听感当唯一标准。
+每一步都用 underruns 计数和环水位验收，别拿听感当唯一标准。

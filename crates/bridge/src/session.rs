@@ -1231,6 +1231,7 @@ fn boot(config_path: Option<String>) -> Result<Booted, String> {
         ring_frames: live.audio.ring_frames,
         prefill_frames: live.audio.prefill_frames,
         device_buffer_frames: live.audio.device_buffer_frames,
+        target_frames: live.audio.target_frames,
         keylock: live.keylock,
     };
     let pipeline =
