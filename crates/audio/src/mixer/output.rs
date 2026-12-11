@@ -205,6 +205,38 @@ fn frames_of(delay: std::time::Duration, sample_rate: u32) -> usize {
     (delay.as_secs_f64() * f64::from(sample_rate.max(1))) as usize
 }
 
+/// Maps a stereo block onto interleaved device frames: channel pair, per-destination trim, and the
+/// mono fallback.
+///
+/// Shared by the ring path ([`Output::write`]) and the inline one
+/// ([`Engine::fill`](crate::engine::Engine::fill)), so a destination sounds the same whichever of the
+/// two is feeding it.
+pub(crate) fn map_block(
+    out: &mut [f32],
+    left: &[f32],
+    right: &[f32],
+    channels: usize,
+    pair: (u16, u16),
+    gain: f32,
+) {
+    let channels = channels.max(1);
+    let frames = left.len().min(right.len()).min(out.len() / channels);
+    out[..frames * channels].fill(0.0);
+    let (l, r) = (pair.0 as usize, pair.1 as usize);
+    for i in 0..frames {
+        let base = i * channels;
+        match (l < channels, r < channels) {
+            (true, true) => {
+                out[base + l] = left[i] * gain;
+                out[base + r] = right[i] * gain;
+            }
+            // A mono destination gets the sum, not the left channel: a cue on a 1ch device must
+            // still tell you what is happening on both sides.
+            _ => out[base] = (left[i] + right[i]) * 0.5 * gain,
+        }
+    }
+}
+
 /// Whether a ring with `free_frames` of room and `fill_frames` of audio should take another block.
 ///
 /// Two separate questions, and the second is the whole latency work: room for a whole block (a
@@ -296,6 +328,9 @@ pub struct Output {
     /// The callback-side `starved` count this output has already acted on, so one padded callback
     /// raises the level once rather than on every producer pass.
     padded_seen: u64,
+    /// True when the device's callback renders the mix itself ([`Sink::adopt_inline`]): there is no
+    /// ring, nothing to write, and no way to run dry.
+    inline: bool,
 }
 
 impl Output {
@@ -433,6 +468,7 @@ impl Output {
             ring_frames: 0,
             target_frames: tuning.target_frames.map(|target| target.max(block_frames)),
             padded_seen: 0,
+            inline: false,
         };
 
         let ring_frames = tuning.ring_frames.max(block_frames);
@@ -535,6 +571,7 @@ impl Output {
             ring_frames: 0,
             target_frames: None,
             padded_seen: 0,
+            inline: false,
         }
     }
 
@@ -652,6 +689,11 @@ impl Output {
     /// what made the latency the ring's capacity. A sink keeps nothing, so it never holds the
     /// producer up.
     pub fn needs_block(&self, block_frames: usize) -> bool {
+        if self.inline {
+            // The device's own callback renders: there is no ring to keep filled, and a producer
+            // writing blocks would have nowhere to put them.
+            return false;
+        }
         below_watermark(
             self.free_frames(),
             self.fill_frames(),
@@ -674,9 +716,10 @@ impl Output {
     /// That is not a tuning preference: the callback gets `avail_frames` from ALSA, so a ring
     /// smaller than one callback underruns *every* callback, and the padded silence makes the mix
     /// play slow and broken. The mixer reopens the destination with a ring that fits (see
-    /// [`Mixer::widen_output_rings`](super::Mixer::widen_output_rings)).
+    /// [`Sink::tune`]).
     pub fn ring_shortfall(&self) -> Option<usize> {
-        if !self.is_live() {
+        if !self.is_live() || self.inline {
+            // An inline destination has no ring to be short of: its callback renders instead.
             return None;
         }
         let wanted = self.callback.frames.load(Ordering::Relaxed);
@@ -744,24 +787,15 @@ impl Output {
         // De-interleave -> remap -> trim -> interleave into the device-shaped frame buffer, then
         // one push. The trim is the output's own gain, applied here because it is per-destination
         // (a quiet pair of speakers, a hot headphone amp), not per-signal.
-        self.frame[..frames * self.device_channels].fill(0.0);
-        let (l, r) = (self.channels.0 as usize, self.channels.1 as usize);
-        let gain = self.gain;
-        for i in 0..frames {
-            let base = i * self.device_channels;
-            match (l < self.device_channels, r < self.device_channels) {
-                (true, true) => {
-                    self.frame[base + l] = bus.l[i] * gain;
-                    self.frame[base + r] = bus.r[i] * gain;
-                }
-                // A mono destination gets the sum, not the left channel: a cue on a 1ch device must
-                // still tell you what is happening on both sides.
-                _ => {
-                    self.frame[base] = (bus.l[i] + bus.r[i]) * 0.5 * gain;
-                }
-            }
-        }
         let len = frames * self.device_channels;
+        map_block(
+            &mut self.frame[..len],
+            &bus.l[..frames],
+            &bus.r[..frames],
+            self.device_channels,
+            self.channels,
+            self.gain,
+        );
         // From here on the stream has started: a callback that pads is losing audio, not waiting for
         // the producer's first block (see [`CallbackStats::padded`]).
         self.callback.started.store(true, Ordering::Relaxed);
@@ -777,6 +811,55 @@ impl Output {
     /// The scratch block size this output was built for.
     pub fn block_frames(&self) -> usize {
         self.block_frames
+    }
+
+    /// Replaces this destination's stream with one whose callback *renders* the mix itself.
+    ///
+    /// The ring and its stream go first: the same PCM cannot be opened twice, so the old stream has
+    /// to be dropped before the new one is asked for. That makes this a startup step (a device that
+    /// refuses the reopen would take the mixer with it, since the engine has already moved into the
+    /// callback) rather than something to retry in the audio loop.
+    fn go_inline(
+        &mut self,
+        sample_rate: u32,
+        tuning: OutputTuning,
+        engine: crate::engine::Engine,
+    ) -> Result<(), String> {
+        let Some(name) = self.device.clone() else {
+            return Err("this destination has no device to render into".to_owned());
+        };
+        let host = cpal::default_host();
+        let device = match resolve_device(&host, Some(&name)) {
+            DeviceLookup::Named {
+                device: Some(device),
+                ..
+            } => device,
+            _ => return Err(format!("{name} is not there any more")),
+        };
+        let Some(config) = preferred_config(&device, sample_rate, self.device_channels) else {
+            return Err(format!("{name} no longer offers the engine's format"));
+        };
+        self.producer = None;
+        self._stream = None;
+        let stream = build_inline_stream(
+            &device,
+            &config,
+            engine,
+            &self.name,
+            tuning.device_buffer_frames,
+            Arc::clone(&self.callback),
+            self.device_channels,
+            self.channels,
+            self.gain,
+        )?;
+        self._stream = Some(stream);
+        self.inline = true;
+        self.ring_frames = 0;
+        eprintln!(
+            "[audio] {}: rendering in the device callback — no ring, so nothing to pad",
+            self.name
+        );
+        Ok(())
     }
 }
 
@@ -1220,6 +1303,134 @@ fn data_capacity(_config: &cpal::SupportedStreamConfig) -> usize {
     OUTPUT_RING_CAPACITY * CHANNELS * 8
 }
 
+/// The render side as a device callback holds it.
+///
+/// The thread belongs to cpal, so this is the only place that can promote it — and it must, because
+/// an inline callback *is* the engine now: running it at ordinary priority would trade the ring's
+/// jitter margin for nothing.
+struct InlineRenderer {
+    engine: crate::engine::Engine,
+    priority: Option<crate::rt::Priority>,
+    stats: Arc<CallbackStats>,
+    sample_rate: u32,
+    channels: usize,
+    pair: (u16, u16),
+    gain: f32,
+}
+
+impl InlineRenderer {
+    fn run(&mut self, data: &mut [f32], info: &cpal::OutputCallbackInfo) {
+        if self.priority.is_none() {
+            match crate::rt::promote_current_thread() {
+                Ok(priority) => {
+                    eprintln!("[audio] device callback: {}", priority.label());
+                    self.priority = Some(priority);
+                }
+                Err(reason) => eprintln!(
+                    "[audio] device callback: no real-time priority ({reason}); a busy machine can \
+                     now miss a period"
+                ),
+            }
+        }
+        self.stats.record(data.len() / self.channels);
+        self.stats.latency(info, self.sample_rate);
+        self.engine.fill(data, self.channels, self.pair, self.gain);
+    }
+}
+
+/// Builds the stream whose callback *renders* the mix, for the one destination that plays.
+///
+/// Same device, same format, same trim — only instead of copying from a ring, the callback asks the
+/// engine for exactly the frames it needs. This is what removes the padding failure mode: a callback
+/// cannot run out of audio that it renders itself.
+#[allow(clippy::too_many_arguments)]
+fn build_inline_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    engine: crate::engine::Engine,
+    name: &str,
+    device_buffer_frames: Option<usize>,
+    callback: Arc<CallbackStats>,
+    channels: usize,
+    pair: (u16, u16),
+    gain: f32,
+) -> Result<cpal::Stream, String> {
+    let mut stream_config = config.config();
+    if let Some(requested) = device_buffer_frames {
+        let frames = clamp_device_buffer(requested, config.buffer_size());
+        stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
+        eprintln!("[audio] {name}: device buffer {frames} frames (fixed)");
+    }
+    let label = name.to_owned();
+    let on_error = move |err: cpal::StreamError| eprintln!("[audio] {label}: stream error: {err}");
+    let channels = channels.max(1);
+    let sample_rate = config.sample_rate().0;
+    if !playable_format(config.sample_format()) {
+        return Err(format!("{:?} cannot be fed", config.sample_format()));
+    }
+    let renderer = InlineRenderer {
+        engine,
+        priority: None,
+        stats: callback,
+        sample_rate,
+        channels,
+        pair,
+        gain,
+    };
+    let built = match config.sample_format() {
+        cpal::SampleFormat::F32 => {
+            let mut renderer = renderer;
+            device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    renderer.run(data, info);
+                },
+                on_error,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            // Sized here, outside the real-time callback.
+            let mut scratch: Vec<f32> = vec![0.0; data_capacity(config)];
+            let mut renderer = renderer;
+            device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    grow(&mut scratch, data.len());
+                    let (buffer, _) = scratch.split_at_mut(data.len());
+                    renderer.run(buffer, info);
+                    for (out, sample) in data.iter_mut().zip(&*buffer) {
+                        *out = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                    }
+                },
+                on_error,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let mut scratch: Vec<f32> = vec![0.0; data_capacity(config)];
+            let mut renderer = renderer;
+            device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    grow(&mut scratch, data.len());
+                    let (buffer, _) = scratch.split_at_mut(data.len());
+                    renderer.run(buffer, info);
+                    for (out, sample) in data.iter_mut().zip(&*buffer) {
+                        *out = ((sample.clamp(-1.0, 1.0) + 1.0) * 0.5 * f32::from(u16::MAX)) as u16;
+                    }
+                },
+                on_error,
+                None,
+            )
+        }
+        format => return Err(format!("{format:?} cannot be fed")),
+    };
+    let stream = built.map_err(|err| err.to_string())?;
+    stream.play().map_err(|err| err.to_string())?;
+    Ok(stream)
+}
+
 fn grow(scratch: &mut Vec<f32>, needed: usize) {
     if scratch.len() < needed {
         scratch.resize(needed, 0.0);
@@ -1433,6 +1644,41 @@ impl Sink {
         self.outputs.needs_block(block_frames)
     }
 
+    /// How many destinations are actually feeding a device.
+    pub fn live_count(&self) -> usize {
+        self.outputs.iter().filter(|output| output.is_live()).count()
+    }
+
+    /// The first destination that is feeding a device.
+    pub fn first_live(&self) -> Option<usize> {
+        self.outputs.iter().position(Output::is_live)
+    }
+
+    /// True when the mix is rendered by a device callback rather than by a producer thread.
+    pub fn is_inline(&self) -> bool {
+        self.outputs.iter().any(|output| output.inline)
+    }
+
+    /// Hands the mix to `index`'s own callback and drops that destination's ring.
+    ///
+    /// The callback then renders exactly the frames the device asks for, so there is nothing to run
+    /// dry and nothing to pad. The engine moves into the callback, which is why this is a one-way
+    /// step: a device that refuses the reopened stream is a startup error rather than a silent
+    /// downgrade, because the mixer has already left for the callback by then.
+    pub(crate) fn adopt_inline(
+        &mut self,
+        index: usize,
+        sample_rate: u32,
+        engine: crate::engine::Engine,
+    ) -> Result<(), String> {
+        let tuning = self.tuning;
+        let output = self
+            .outputs
+            .get_mut(index)
+            .ok_or_else(|| format!("no destination {index}"))?;
+        output.go_inline(sample_rate, tuning, engine)
+    }
+
     /// Grows a ring the device's callback does not fit in, and raises a water level the device proves
     /// too thin. Called between blocks by the producer loop.
     ///
@@ -1446,6 +1692,10 @@ impl Sink {
             let Some(output) = self.outputs.get_mut(index) else {
                 continue;
             };
+            if output.inline {
+                // No ring, so no level to keep: the callback gets what it asks for.
+                continue;
+            }
             let Some((target, reason)) = output.tune_target(self.block_frames) else {
                 continue;
             };

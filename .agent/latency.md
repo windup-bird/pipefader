@@ -44,9 +44,13 @@ Stage 2 做完了：`target_frames` 水位、`needs_block` 的门、水位自学
 
 Stage 3 才上 Mixxx 模型：clock-ref 设备在回调里跑 `Mixer::process`，生产者线程降级成准备线程（`Deck::new`、解码、分析留在外面，deck 通过无锁槽交接，旧 Arc 回传给准备线程释放），副设备用 2–3 chunk FIFO 加漂移补偿，延迟落到设备 period（2.9–5ms）。
 
-已经走了第一步：`Mixer` 不再持有设备，`Sink`（在 `mixer/output.rs`）单独拥有 `Outputs`、`OutputTuning`、`sample_rate` 和开流/撑环/水位那套逻辑；一个 block 出来是 `mixer.process(&ctx)` 之后 `sink.deliver(&mixer)`。路由（`Routes`，哪条 bus 去哪个目的地下标）也从设备那一半里分出来：`Sink::open`/`refresh` 报告设备允许的路由，`Mixer::with_routes` 接收它，`reload` 只重建 DSP、由调用方再开设备。这样 DSP 可以独立于 stream 被任何线程拥有，是“把回调塞进声卡”的前置条件。
+已经走了两步。第一步：`Mixer` 不再持有设备，`Sink`（在 `mixer/output.rs`）单独拥有 `Outputs`、`OutputTuning`、`sample_rate` 和开流/撑环/水位那套逻辑；路由（`Routes`）也从设备那一半里分出来：`Sink::open`/`refresh` 报告设备允许的路由，`Mixer::with_routes` 接收它。第二步：目的地只有一个在响时，混音器直接搬进那个设备的回调（`engine.rs` 的 `Engine` + `Sink::adopt_inline`），`Output` 的环被丢掉，回调按声卡要多少帧就渲染多少帧；命令和查询走 bounded channel 进回调（`Op`/`Query`），回调用 `route_engine` 在块边界应用，答案从回调送回来。这时 callback 线程自己提实时优先级（`InlineRenderer` 第一次被调用时 promote，因为线程是 cpal 的）。
 
-下一步是把 mixer 真正搬进回调：`Output` 的 trampoline 换成一个渲染闭包，`Sink::open` 收下 mixer（或一个能拿到它的句柄），命令从“生产者线程直接改混音器”改成无锁队列——准备好素材（`Load` 的 `Deck`、FX 链、stem 数据）在生产者线程做，回调只做 swap；这一步之前 `route()` 里所有会分配的分支都要先改成“准备 + 应用”两段。
+单目的地这台 Windows 机器上：`output list` 显示 `lat 10.0ms ring 0 fill 0`，20 秒真实播放 0 次补静音，播放头按实时推进；同一台机器走环 + 水位时是 84ms（填满）/51ms（水位 2080）/21ms（水位 1024，一分钟补一次）。10ms 就是设备自己报的 playback 延迟——环没了，也就没有“存货用光”这件事。
+
+两个及以上目的地在响时仍然走环：一个 stream 才能当钟，副设备的 FIFO（2–3 chunk + 漂移补偿）还没做，因为副输出现在还需要“把生产者端从 `Output` 里拆出来交给回调”这一刀。inline 模式下 `output refresh`/`mixer reload` 会直接拒绝并要求重启，因为重建 destination 会连回调里那个引擎一起丢掉——正经做法是回调把 `Engine` 交还出来、重建 sink、再 adopt 一次，这是下一刀。
+
+下一步是把 mixer 真正搬进回调的那些边角补完：`Engine` 交还（refresh/reload 不用重启）、副设备 FIFO、`Engine::fill` 里 `BLOCK_SIZE` 之外的块长（现在是按 256 帧渲染再切给任意长度，够用但多一层拷贝）。
 
 Stage 4 是驱动层和采集：WASAPI exclusive、PipeWire 后端、AAudio 低延迟路径，以及和输出同钟的输入路径，这是 DVS 的前提。
 

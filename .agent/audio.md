@@ -2,7 +2,9 @@
 
 `crates/audio` 是实时引擎，不做文件 IO、不碰配置文本。`deck/` 是播放状态和 transport，`flow/` 是 time-stretch 的流式装载（分段计算、流式装载，分离时间跑赢播放时间就算实时），`fx/` 是效果器，`mixer/` 是推子、EQ、通道、多输出和限幅，`pipeline.rs` 把 mixer 挂到音频后端上，`ringbuf.rs` / `sync.rs` 是跨线程传递。
 
-`mixer/` 里分两半：`Mixer` 只有 DSP（通道、两条 bus、路由下标），`Sink`（`mixer/output.rs`）只有设备（cpal stream、环、水位、开流/重开那一套）。一个 block 是 `mixer.process(&ctx)` 之后 `sink.deliver(&mixer)`，`Sink::open`/`refresh` 顺便报告设备允许的路由（`Routes`）。这么分是为了让 DSP 能独立于 stream 被别的线程拥有（延迟工作的 Stage 3 要把混音搬进声卡回调）。
+`mixer/` 里分两半：`Mixer` 只有 DSP（通道、两条 bus、路由下标），`Sink`（`mixer/output.rs`）只有设备（cpal stream、环、水位、开流/重开那一套）。环那条路上，一个 block 是 `mixer.process(&ctx)` 之后 `sink.deliver(&mixer)`，`Sink::open`/`refresh` 顺便报告设备允许的路由（`Routes`）。
+
+只有一个目的地在响时，引擎换另一条路：混音器搬进那个设备的回调（`engine.rs` 的 `Engine`，由 `Sink::adopt_inline` 装进去），回调要多少帧就渲染多少帧，没有环。命令/查询从 `Op` 队列进回调，`route_engine` 在块边界应用；`output refresh` 和 `mixer reload` 在这个模式下要重启（引擎在回调里，拿不回来）。两条路的分界就是“有几个 destination 真的在响”。
 
 时间契约是硬的：`BLOCK_SIZE = 256`，引擎按这个节奏被喂数据，`OUTPUT_RING_CAPACITY = 4096`、`PREFILL_FRAMES = 2048`。回调里不分配内存、不做文件 IO，命令走通道到引擎线程。
 

@@ -18,6 +18,10 @@
 //! config sets one: the producer then stops at that fill instead of filling the ring, which is what
 //! takes the ring's capacity out of the latency. Sleeping a hair under a block's duration in both
 //! cases is what keeps two playheads locked to real time instead of drifting while a buffer has slack.
+//!
+//! With exactly one live destination there is no ring at all: the mixer moves into that device's
+//! callback (`crate::engine`) and renders what the device asks for, so this thread only forwards
+//! commands and queries and waits. The device's clock is the pace there.
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -27,6 +31,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use protocol::{Command, CommandResponse, DeckId, DeckState, KeylockSettings, Shared};
 
 use crate::deck::Deck;
+use crate::engine::{Engine, Op, Query, QueryResponse};
 use crate::mixer::config::{MixerConfig, MixerError};
 use crate::mixer::{Mixer, OutputError, Sink};
 use crate::sync::SyncGroup;
@@ -165,22 +170,6 @@ pub struct AudioPipeline {
     query_tx: Option<Sender<(Query, Sender<QueryResponse>)>>,
 }
 
-/// A read that has to happen on the mixer's thread.
-enum Query {
-    /// The PCM a deck is playing, for out-of-band analysis.
-    DeckSource(DeckId),
-    /// How many channels the mixer owns — the deck-id range a front-end should accept.
-    ChannelCount,
-    /// The last master/cue block peaks and the dropped-sample count.
-    Meters,
-}
-
-enum QueryResponse {
-    Source(Option<Shared>),
-    Count(usize),
-    Meters(Meters),
-}
-
 impl AudioPipeline {
     /// Builds the mixer from `cfg` at the engine rate and starts the producer thread.
     pub fn start(cfg: MixerConfig) -> Result<Self, PipelineError> {
@@ -228,8 +217,8 @@ impl AudioPipeline {
                     }
                 };
                 // The devices open first: their answers decide the routing the mixer is built with.
-                let (sink, routes) = Sink::open(&thread_cfg, sample_rate, BLOCK_SIZE, tuning.into());
-                let mut mixer = match Mixer::with_routes(thread_cfg, sample_rate, routes) {
+                let (mut sink, routes) = Sink::open(&thread_cfg, sample_rate, BLOCK_SIZE, tuning.into());
+                let mut mixer = match Mixer::with_routes(thread_cfg.clone(), sample_rate, routes) {
                     Ok(mixer) => mixer,
                     Err(err) => {
                         let _ = boot_tx.send(Err(err.into()));
@@ -237,6 +226,25 @@ impl AudioPipeline {
                     }
                 };
                 mixer.set_keylock_window(tuning.keylock);
+
+                // One live destination is the case the engine can render *inside* the device's
+                // callback: the callback then gets exactly the frames it asks for and there is no
+                // buffer to run dry (see `engine.rs`). Two or more still go through the rings,
+                // because only one stream can be the clock (the secondary FIFO is not built yet).
+                if sink.live_count() == 1 {
+                    let index = sink.first_live().unwrap_or(0);
+                    let (ops_tx, ops_rx) = crossbeam_channel::unbounded::<Op>();
+                    let engine = Engine::new(mixer, SyncGroup::default(), ops_rx, sample_rate);
+                    // The mixer moves into the callback here; a device that refuses the reopened
+                    // stream is a startup error rather than something to paper over.
+                    if let Err(reason) = sink.adopt_inline(index, sample_rate, engine) {
+                        let _ = boot_tx.send(Err(PipelineError::Device(reason)));
+                        return;
+                    }
+                    let _ = boot_tx.send(Ok(()));
+                    return Self::inline_loop(ops_tx, sink, cmd_rx, query_rx, resp_tx);
+                }
+
                 let _ = boot_tx.send(Ok(()));
                 Self::producer_loop(
                     mixer,
@@ -418,6 +426,109 @@ impl Drop for AudioPipeline {
     }
 }
 
+impl AudioPipeline {
+    /// The producer's loop when a device callback renders the mix.
+    ///
+    /// Nothing is rendered here: the mixer, the transport and the sync group live in the callback,
+    /// so commands and queries that need them are forwarded, and the answers come back through the
+    /// reply channel they carry. What stays local is what only touches devices — `output list`,
+    /// `output refresh`, and the sink half of `mixer reload`. Waiting instead of pacing is the point:
+    /// the device's clock is the pace now.
+    fn inline_loop(
+        ops: Sender<Op>,
+        sink: Sink,
+        cmd_rx: Receiver<Command>,
+        query_rx: Receiver<(Query, Sender<QueryResponse>)>,
+        resp_tx: Sender<CommandResponse>,
+    ) {
+        // A command's answer comes from the next block the device asks for. If no answer arrives the
+        // device is gone; say so rather than blocking the front-end forever.
+        const ANSWER_WAIT: Duration = Duration::from_millis(250);
+        loop {
+            while let Ok((query, answer)) = query_rx.try_recv() {
+                let (reply, answer_rx) = crossbeam_channel::bounded(1);
+                if ops.send(Op::Query { query, reply }).is_err() {
+                    return;
+                }
+                match answer_rx.recv_timeout(ANSWER_WAIT) {
+                    Ok(QueryResponse::Meters(mut meters)) => {
+                        // The device half, which the mixer no longer knows about.
+                        meters.overruns = sink.overruns();
+                        meters.latency_frames = sink.latency_frames();
+                        let _ = answer.send(QueryResponse::Meters(meters));
+                    }
+                    Ok(response) => {
+                        let _ = answer.send(response);
+                    }
+                    // Dropped: the caller's own timeout reports it.
+                    Err(_) => {}
+                }
+            }
+
+            match cmd_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(Command::Quit) => {
+                    let _ = resp_tx.send(CommandResponse::Ok);
+                    return;
+                }
+                Ok(command) => {
+                    if let Some(response) = route_inline(&ops, &sink, command, ANSWER_WAIT)
+                    {
+                        if resp_tx.send(response).is_err() {
+                            return; // nobody left to answer
+                        }
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                // Nobody left sending: stop rather than spin.
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+/// The inline path's dispatcher: device commands are served here, everything else is forwarded to
+/// the callback that owns the mixer.
+fn route_inline(
+    ops: &Sender<Op>,
+    sink: &Sink,
+    command: Command,
+    wait: Duration,
+) -> Option<CommandResponse> {
+    match command {
+        Command::Output { op } => Some(match op {
+            protocol::OutputOp::List => CommandResponse::Outputs(sink.statuses()),
+            // Rebuilding a destination would drop the stream that owns the mixer, and there is no
+            // way back from that: the callback would have to hand the engine to this thread and get
+            // a new one, which is the next step for this path rather than something to fake.
+            protocol::OutputOp::Refresh => {
+                error("inline rendering is live: restart to rebind outputs".to_owned())
+            }
+        }),
+        Command::MixerReload { text } => {
+            let _ = text;
+            Some(error("inline rendering is live: reload needs a restart".to_owned()))
+        }
+        // Everything else belongs to the mixer: forward it with a channel to answer on.
+        other => {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            if ops
+                .send(Op::Command {
+                    command: other,
+                    reply: Some(reply),
+                })
+                .is_err()
+            {
+                return Some(error("the audio callback is gone".to_owned()));
+            }
+            match answer.recv_timeout(wait) {
+                Ok(response) => Some(response),
+                // The front-end gets an ack rather than a hang; the log line is the honest part.
+                Err(_) => Some(error("the audio callback did not answer in time".to_owned())),
+            }
+        }
+    }
+}
+
 fn drain_queries(
     mixer: &mut Mixer,
     sink: &Sink,
@@ -480,6 +591,40 @@ fn sleep_until_next(started: Instant, pace: Duration) {
 fn route(
     mixer: &mut Mixer,
     sink: &mut Sink,
+    sync: &mut SyncGroup,
+    command: Command,
+) -> Option<CommandResponse> {
+    match command {
+        // Device commands, which need the sink.
+        Command::Output { op } => Some(match op {
+            protocol::OutputOp::List => CommandResponse::Outputs(sink.statuses()),
+            protocol::OutputOp::Refresh => {
+                let (statuses, routes) = sink.refresh(mixer.config());
+                mixer.set_routes(routes);
+                CommandResponse::Outputs(statuses)
+            }
+        }),
+        Command::MixerReload { text } => Some(match mixer.reload(&text) {
+            Ok(()) => {
+                // The new topology brings new destinations: reopen them and re-route the buses by
+                // whichever of them the devices allow.
+                let (statuses, routes) = sink.refresh(mixer.config());
+                mixer.set_routes(routes);
+                CommandResponse::Outputs(statuses)
+            }
+            Err(err) => error(format!("reload: {}", err.message())),
+        }),
+        other => route_engine(mixer, sync, other),
+    }
+}
+
+/// Applies one command to the mixer, returning the answer when the caller expects one.
+///
+/// Transport commands go to the deck inside a channel; FX commands are the mixer's own business.
+/// `Quit` is handled by the loop, so it never reaches here, and device commands are the caller's:
+/// this half is shared by the ring path and the callback that renders inline.
+pub(crate) fn route_engine(
+    mixer: &mut Mixer,
     sync: &mut SyncGroup,
     command: Command,
 ) -> Option<CommandResponse> {
@@ -586,24 +731,16 @@ fn route(
             Ok(()) => CommandResponse::Ok,
             Err(err) => error(err),
         }),
-        Output { op } => Some(match op {
-            protocol::OutputOp::List => CommandResponse::Outputs(sink.statuses()),
-            protocol::OutputOp::Refresh => {
-                let (statuses, routes) = sink.refresh(mixer.config());
-                mixer.set_routes(routes);
-                CommandResponse::Outputs(statuses)
-            }
-        }),
+        // The mixer half of a reload: the topology comes back from the file, the destinations are
+        // the caller's business (the sink reopens them, the inline path's producer or this one routes
+        // the buses again).
         MixerReload { text } => Some(match mixer.reload(&text) {
-            Ok(()) => {
-                // The new topology brings new destinations: reopen them and re-route the buses by
-                // whichever of them the devices allow.
-                let (statuses, routes) = sink.refresh(mixer.config());
-                mixer.set_routes(routes);
-                CommandResponse::Outputs(statuses)
-            }
+            Ok(()) => CommandResponse::Ok,
             Err(err) => error(format!("reload: {}", err.message())),
         }),
+        // Device commands are the caller's: the ring path serves them locally, the inline path's
+        // producer does. Reaching here would mean a caller forgot whose command it was.
+        Output { .. } => Some(error("output commands are not the mixer's".to_owned())),
         Stem { deck_id, op } => Some(match mixer.apply_stem(deck_id, op) {
             Ok(()) => CommandResponse::Ok,
             Err(err) => error(err),

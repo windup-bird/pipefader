@@ -14,6 +14,7 @@
 #![allow(clippy::module_inception)]
 
 pub mod deck;
+pub(crate) mod engine;
 pub mod flow;
 pub mod fx;
 pub mod mixer;
