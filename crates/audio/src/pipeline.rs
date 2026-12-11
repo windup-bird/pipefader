@@ -43,12 +43,8 @@ use crate::SAMPLE_RATE;
 pub struct AudioTuning {
     /// Output ring capacity in frames.
     pub ring_frames: usize,
-    /// Frames of silence pushed before each stream starts.
-    pub prefill_frames: usize,
     /// Device buffer in frames, or `None` for the backend's own default.
     pub device_buffer_frames: Option<usize>,
-    /// Frames of audio the rings are kept at, or `None` to fill them to capacity.
-    pub target_frames: Option<usize>,
     /// Keylock STFT window, read from `live.toml` at startup.
     pub keylock: KeylockSettings,
 }
@@ -57,9 +53,7 @@ impl From<AudioTuning> for crate::mixer::OutputTuning {
     fn from(tuning: AudioTuning) -> Self {
         Self {
             ring_frames: tuning.ring_frames,
-            prefill_frames: tuning.prefill_frames,
             device_buffer_frames: tuning.device_buffer_frames,
-            target_frames: tuning.target_frames,
         }
     }
 }
@@ -227,17 +221,27 @@ impl AudioPipeline {
                 };
                 mixer.set_keylock_window(tuning.keylock);
 
-                // One live destination is the case the engine can render *inside* the device's
-                // callback: the callback then gets exactly the frames it asks for and there is no
-                // buffer to run dry (see `engine.rs`). Two or more still go through the rings,
-                // because only one stream can be the clock (the secondary FIFO is not built yet).
-                if sink.live_count() == 1 {
-                    let index = sink.first_live().unwrap_or(0);
+                // One live destination makes that device the clock: the mixer moves into its callback,
+                // which renders exactly the frames the device asks for — there is no buffer to run
+                // dry (see `engine.rs`). Any other live destination becomes a follower: the clock
+                // publishes into its ring a couple of chunks deep, and its own callback drains that.
+                // Only a session with nothing playing into a device keeps the mix on this thread.
+                if let Some(clock) = sink.first_live() {
                     let (ops_tx, ops_rx) = crossbeam_channel::unbounded::<Op>();
-                    let engine = Engine::new(mixer, SyncGroup::default(), ops_rx, sample_rate);
+                    let mut engine = Engine::new(mixer, SyncGroup::default(), ops_rx, sample_rate);
+                    let feeds = sink.take_feeds(clock);
+                    for feed in &feeds {
+                        eprintln!(
+                            "[audio] {}: follows the clock device through a {} frame FIFO ({:.0} ms)",
+                            feed.name(),
+                            feed.target_frames(),
+                            feed.target_frames() as f64 * 1000.0 / f64::from(sample_rate.max(1)),
+                        );
+                    }
+                    engine.add_feeds(feeds);
                     // The mixer moves into the callback here; a device that refuses the reopened
                     // stream is a startup error rather than something to paper over.
-                    if let Err(reason) = sink.adopt_inline(index, sample_rate, engine) {
+                    if let Err(reason) = sink.adopt_inline(clock, sample_rate, engine) {
                         let _ = boot_tx.send(Err(PipelineError::Device(reason)));
                         return;
                     }
@@ -246,7 +250,7 @@ impl AudioPipeline {
                 }
 
                 let _ = boot_tx.send(Ok(()));
-                Self::producer_loop(
+                Self::headless_loop(
                     mixer,
                     sink,
                     SyncGroup::default(),
@@ -336,7 +340,7 @@ impl AudioPipeline {
     ///
     /// The mixer is owned outright here — no `Mutex`, no lock ordering to reason about, and a reader
     /// on another thread can only ever ask via a query, which is answered between blocks.
-    fn producer_loop(
+    fn headless_loop(
         mut mixer: Mixer,
         mut sink: Sink,
         mut sync: SyncGroup,
@@ -381,30 +385,12 @@ impl AudioPipeline {
                 return;
             }
 
-            // Backpressure from the devices, not from a clock: with a live output the callback drains
-            // at the hardware rate, so producing only while every destination has room for a block
-            // keeps the transport locked to real time. With no output there is no consumer, and only
-            // the sleep paces.
-            //
-            // "Room for a block" is the floor; a configured water level is the ceiling on top of it.
-            // Waiting for a *whole* ring to empty is what made the latency the ring's capacity, so
-            // with `target_frames` set the producer stops at the level instead.
-            if !sink.needs_block(BLOCK_SIZE) {
-                sleep_until_next(started, pace);
-                continue;
-            }
-            // Beat-sync samples positions *before* anything renders, so every follower compares
-            // itself against its leader's position from this block rather than the last one.
+            // Nothing is playing into a device, so there is no hardware clock: the wall clock is the
+            // only metronome. Mixing anyway is what keeps the decks, the sync group and the effects
+            // running — a session with no output still has transport, positions and meters.
             sync.prepare(&mut mixer);
             let ctx = mixer.make_ctx(sample_rate);
             mixer.process(&ctx);
-            // Render, then deliver: the mixer touches no device, the sink does nothing else.
-            sink.deliver(&mixer);
-            // A device that asked for a bigger chunk than our ring holds underruns on every
-            // callback (the mix crawls, padded with silence). The callback records its size; growing
-            // the ring is a one-off reopen, and a no-op once it fits. The same pass raises a water
-            // level the device's callback would starve under.
-            sink.tune();
             sleep_until_next(started, pace);
         }
     }

@@ -21,7 +21,7 @@ use protocol::{OutputRole, OutputState, OutputStatus};
 use super::bus::Bus;
 use super::config::{MixerConfig, OutputConfig};
 use crate::ringbuf::{fill_with_silence_on_underrun, push_samples, AudioRingBuffer};
-use crate::{CHANNELS, OUTPUT_RING_CAPACITY, PREFILL_FRAMES};
+use crate::{CHANNELS, OUTPUT_RING_CAPACITY};
 
 /// Identifies one output. Stable for the life of a `Mixer`; `MixerConfig` assigns them.
 pub type OutputId = u8;
@@ -36,36 +36,17 @@ pub struct OutputTuning {
     /// one device callback plus a block, so this is a ceiling rather than the number a listener
     /// hears.
     pub ring_frames: usize,
-    /// Frames of silence pushed before the stream starts, so the device never waits on the first
-    /// block. Capped at half the ring.
-    pub prefill_frames: usize,
-    /// Device buffer in frames, or `None` for whatever the backend chooses. On ALSA the backend
-    /// default is a 25 ms period and a 100 ms buffer; `Some(512)` asks for a 128-frame period
-    /// (~2.9 ms) and a 512-frame buffer (~11.6 ms).
-    ///
-    /// Best effort: a PCM path that refuses a fixed buffer (ALSA's `dmix`/`plug` behind
-    /// `sysdefault`, i.e. most USB interfaces) gets the backend default instead of a failed build.
-    /// Latency is a preference; silence is not.
+    /// Device buffer in frames, handed to cpal as BufferSize::Fixed; None keeps the backend's
+    /// default. This is the latency a listener pays: the clock device renders inside its own callback,
+    /// so what is left is the device's buffer plus the FIFO a follower keeps.
     pub device_buffer_frames: Option<usize>,
-    /// Frames of audio the ring is kept at — the water level the producer fills to — or `None` to
-    /// fill it to capacity (the historical controller).
-    ///
-    /// This is the latency knob. A ring kept full makes the listener pay for its whole capacity;
-    /// a water level makes them pay for a few blocks, with the capacity left over as the ceiling a
-    /// device callback needs. It cannot go below one device callback plus a block: a callback takes
-    /// everything the device has room for, so a shallower ring is padded with silence on every
-    /// callback, which is silence rather than lower latency. The mixer raises it to that floor when
-    /// it learns the size (see [`Output::raise_target_for_callback`]).
-    pub target_frames: Option<usize>,
 }
 
 impl Default for OutputTuning {
     fn default() -> Self {
         Self {
             ring_frames: OUTPUT_RING_CAPACITY,
-            prefill_frames: PREFILL_FRAMES,
             device_buffer_frames: None,
-            target_frames: None,
         }
     }
 }
@@ -108,8 +89,6 @@ impl std::error::Error for OutputError {}
 /// padded silence makes the mix crawl.
 #[derive(Debug, Default)]
 struct CallbackStats {
-    /// Biggest chunk the device has asked for, in frames.
-    frames: AtomicUsize,
     /// Callbacks that were short of ring.
     starved: AtomicU64,
     /// Samples that had to be padded with silence.
@@ -124,43 +103,13 @@ struct CallbackStats {
     /// available before the stream has been playing for a while. It is too big to size the *ring*
     /// from (ALSA's default asks for the whole 100 ms PCM buffer, then settles to a 25 ms period) but
     /// exactly right as a floor for the water level, which needs to hold at most one callback.
-    first: AtomicUsize,
-    /// Callbacks seen, so the first one can be told apart from the steady state.
-    callbacks: AtomicU64,
     /// Set by the first block the producer writes. Before that the stream is still starting — there
     /// is nothing in the ring for a callback to run out of.
     started: AtomicBool,
 }
 
 impl CallbackStats {
-    /// Records one steady-state callback's size.
-    ///
-    /// The first callback after `play` is deliberately not recorded. It asks for everything the
-    /// device's PCM buffer has room for (cpal passes ALSA's `avail`, and WASAPI's endpoint free
-    /// space), which is the device's *buffer* rather than the chunk it asks for once running — on
-    /// ALSA's default that is 4410 frames against a steady ~1100. Sizing the ring for it pinned the
-    /// latency at the device's whole buffer for the life of the stream, which is exactly what the
-    /// water level is meant to avoid.
-    ///
-    /// Everything after that is a running maximum, and a big chunk stays recorded: the ring has to
-    /// hold one, and the alternative — a callback larger than the ring — is silence in the middle of
-    /// the mix. A device that asked once for its whole buffer after a stall therefore keeps the
-    /// bigger ring; that is the safe side of the trade.
-    fn record(&self, frames: usize) {
-        if self.callbacks.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.first.store(frames, Ordering::Relaxed);
-            return;
-        }
-        self.frames.fetch_max(frames, Ordering::Relaxed);
-    }
 
-    /// The largest chunk the device has asked for, in frames: the steady-state maximum, or the first
-    /// callback's size (which is the device's whole buffer) when that was bigger.
-    fn chunk(&self) -> usize {
-        self.frames
-            .load(Ordering::Relaxed)
-            .max(self.first.load(Ordering::Relaxed))
-    }
 
     /// Records one callback: the chunk it asked for, and the delay the device itself reported for
     /// it. The delay is the only latency figure in the engine that is *measured* rather than sized:
@@ -237,48 +186,136 @@ pub(crate) fn map_block(
     }
 }
 
-/// Whether a ring with `free_frames` of room and `fill_frames` of audio should take another block.
+
+
+/// What a FIFO does about a clock difference, one frame at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nudge {
+    /// Inside the dead band: publish the block as it is.
+    None,
+    /// The follower holds more than its target: drop this block's first frame.
+    Drop,
+    /// The follower holds less than its target: repeat this block's last frame.
+    Hold,
+}
+
+/// Decides how a follower is nudged towards its target level.
 ///
-/// Two separate questions, and the second is the whole latency work: room for a whole block (a
-/// partial write is dropped samples) and a fill still *below* the water level. `target: None` is the
-/// historical controller — every free slot is used, which makes the latency the ring's capacity.
-fn below_watermark(
-    free_frames: Option<usize>,
-    fill_frames: usize,
-    block_frames: usize,
-    target: Option<usize>,
-) -> bool {
-    // A sink takes everything and keeps nothing, so it never holds the producer up.
-    let Some(free) = free_frames else {
-        return true;
-    };
-    if free < block_frames {
-        return false;
-    }
-    match target {
-        None => true,
-        Some(target) => fill_frames < target,
+/// Two devices never run at exactly the same rate, so a fixed buffer either fills or empties. One
+/// frame per block is 20 microseconds at 48 kHz — inaudible — and the dead band of `slack` frames
+/// keeps that from happening on every block. Outside the band the level is pulled back by one frame
+/// per block, which is far more authority than any pair of sound cards needs (100 ppm of skew is
+/// 0.026 frames per block).
+pub fn drift_nudge(level: usize, target: usize, slack: usize) -> Nudge {
+    if level > target.saturating_add(slack) {
+        Nudge::Drop
+    } else if level.saturating_add(slack) < target {
+        Nudge::Hold
+    } else {
+        Nudge::None
     }
 }
 
-/// The water level a configuration is actually worth, given what a device asks for.
+/// Counters only the clock thread writes, for the log and for tests.
+#[derive(Debug, Default)]
+pub struct FeedCounters {
+    /// Blocks whose tail did not fit: the level was above the ring (the nudge should prevent it).
+    pub dropped: u64,
+    /// One-frame corrections made, which is the drift being held.
+    pub nudges: u64,
+}
+
+/// The producer end of a follower destination's ring, handed to the clock device's callback.
 ///
-/// A callback takes everything the device has room for, so a level below one callback plus a block
-/// would be padded with silence on every callback. Two blocks of margin rather than one: one block
-/// covers the device taking a chunk immediately after the producer's last write, the second keeps the
-/// ring off empty while the next block is being rendered (the producer writes whole blocks, so it
-/// cannot top up by less). Raised — never lowered — and never past the ring.
-fn raised_target(
-    configured: usize,
-    callback_frames: usize,
-    block_frames: usize,
-    ring_frames: usize,
-) -> usize {
-    configured.max(
-        callback_frames
-            .saturating_add(2 * block_frames)
-            .min(ring_frames),
-    )
+/// A destination whose device is not the clock cannot render: its callback pulls on another thread,
+/// at another clock rate. So the clock's callback publishes a copy into this ring and the follower
+/// drains it, kept at a couple of chunks by [`drift_nudge`] — a few milliseconds of extra latency
+/// instead of a whole ring, and the two devices stay in step.
+pub struct Feed {
+    /// The destination this feeds, for the log.
+    name: String,
+    producer: Producer<f32>,
+    channels: usize,
+    pair: (u16, u16),
+    gain: f32,
+    capacity_frames: usize,
+    /// Frames kept queued, the level the nudge aims at.
+    target_frames: usize,
+    /// Half the dead band.
+    slack: usize,
+    /// One block plus one frame — the extra frame is what a [`Nudge::Hold`] repeats.
+    frame: Vec<f32>,
+    /// Frames queued, published for `output list` (the follower's callback is the reader).
+    queue: Arc<AtomicUsize>,
+    counters: FeedCounters,
+}
+
+impl Feed {
+    /// Publishes one rendered block, nudging the level towards the target.
+    ///
+    /// Called on the clock device's callback thread, which may not wait: a full ring drops the tail,
+    /// which is why the level is pulled down before it gets there.
+    pub fn publish(&mut self, left: &[f32], right: &[f32]) {
+        let frames = left.len().min(right.len());
+        if frames == 0 || self.channels == 0 {
+            return;
+        }
+        let level = self.level_frames();
+        self.queue.store(level, Ordering::Relaxed);
+        let (start, extra) = match drift_nudge(level, self.target_frames, self.slack) {
+            Nudge::None => (0, 0),
+            Nudge::Drop => {
+                self.counters.nudges += 1;
+                (1.min(frames - 1), 0)
+            }
+            Nudge::Hold => {
+                self.counters.nudges += 1;
+                (0, 1)
+            }
+        };
+        let take = frames - start;
+        map_block(
+            &mut self.frame[..take * self.channels],
+            &left[start..],
+            &right[start..],
+            self.channels,
+            self.pair,
+            self.gain,
+        );
+        if extra > 0 {
+            // Repeat the last frame: one frame of stolen phase, which is the price of a clock that
+            // is not ours.
+            let last = (take - 1) * self.channels;
+            let (head, tail) = self.frame.split_at_mut(take * self.channels);
+            tail[..self.channels].copy_from_slice(&head[last..last + self.channels]);
+        }
+        let len = (take + extra) * self.channels;
+        let written = push_samples(&mut self.producer, &self.frame[..len]);
+        if written < len {
+            self.counters.dropped += 1;
+        }
+    }
+
+    /// Frames queued for the follower, from this end of the ring.
+    pub fn level_frames(&self) -> usize {
+        let free = self.producer.slots() / self.channels.max(1);
+        self.capacity_frames.saturating_sub(free)
+    }
+
+    /// The destination this feed is for.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Frames this feed keeps queued.
+    pub fn target_frames(&self) -> usize {
+        self.target_frames
+    }
+
+    /// Blocks whose tail was dropped, and the one-frame corrections made.
+    pub fn counters(&self) -> &FeedCounters {
+        &self.counters
+    }
 }
 
 /// One hardware destination: a cpal stream, its ring, and the channel mapping into it.
@@ -322,12 +359,10 @@ pub struct Output {
     callback: Arc<CallbackStats>,
     /// This output's ring capacity in frames, so a callback can be compared with it.
     ring_frames: usize,
+    /// Frames queued for this destination, written by its callback and read by the producer side. For
+    /// a follower this is the FIFO the clock device feeds; for the clock itself it stays 0.
+    queue: Arc<AtomicUsize>,
     /// Frames of audio the ring is kept at, or `None` to fill it to capacity. Raised at runtime when
-    /// the device proves the level is too thin (see [`Output::tune_target`]).
-    target_frames: Option<usize>,
-    /// The callback-side `starved` count this output has already acted on, so one padded callback
-    /// raises the level once rather than on every producer pass.
-    padded_seen: u64,
     /// True when the device's callback renders the mix itself ([`Sink::adopt_inline`]): there is no
     /// ring, nothing to write, and no way to run dry.
     inline: bool,
@@ -466,23 +501,12 @@ impl Output {
             writes: 0,
             callback: Arc::new(CallbackStats::default()),
             ring_frames: 0,
-            target_frames: tuning.target_frames.map(|target| target.max(block_frames)),
-            padded_seen: 0,
+            queue: Arc::new(AtomicUsize::new(0)),
             inline: false,
         };
 
         let ring_frames = tuning.ring_frames.max(block_frames);
         output.ring_frames = ring_frames;
-        if let Some(target) = output.target_frames {
-            // Said out loud at startup: this is the number the listener pays, and the capacity is
-            // only the ceiling a callback needs.
-            eprintln!(
-                "[audio] {}: ring kept at {target} frames ({:.0} ms) of its {ring_frames}-frame \
-                 capacity",
-                cfg.name,
-                target as f64 * 1000.0 / f64::from(sample_rate.max(1)),
-            );
-        }
         let ring_channels = output.device_channels.max(1);
         // The latency hint is a *preference*. Some paths (ALSA's `dmix`/`plug` behind
         // `sysdefault`/`default`, which is how a USB DJ controller is usually reached) reject a
@@ -490,28 +514,9 @@ impl Output {
         // silent sink. So the fixed request is retried once with the backend's own default — which
         // needs a fresh ring, because the failed attempt's callback took the consumer with it.
         let mut device_buffer_frames = tuning.device_buffer_frames;
-        // What the device's own buffer is worth in frames, once the backend has clamped the request
-        // to what it supports. The first callback asks for that much before the producer has written
-        // anything, so it is also the least prefill that avoids a silence gap at the start.
-        let device_buffer = device_buffer_frames
-            .map(|requested| clamp_device_buffer(requested, config.buffer_size()) as usize)
-            .unwrap_or(0);
         let stream = loop {
-            let (mut producer, consumer) =
+            let (producer, consumer) =
                 AudioRingBuffer::with_channels(ring_frames, ring_channels).split();
-            // Prefill: the callback starts draining the instant the stream is built. Without a
-            // cushion the first seconds are a race between the producer's first blocks and the
-            // device, and every lost race is a silence gap the listener hears as a click. The
-            // cushion has to cover the device's own buffer — its first callback takes that much —
-            // but never the water level, which is where the ring is meant to stay: prefilling past
-            // it would only add silence the listener hears as a late start.
-            let cushion = tuning.prefill_frames.max(device_buffer);
-            let cap = tuning.target_frames.unwrap_or(ring_frames).max(block_frames);
-            let prefill = cushion.min(cap).min(ring_frames) * ring_channels;
-            if prefill > 0 {
-                let silence = vec![0.0f32; prefill];
-                push_samples(&mut producer, &silence);
-            }
             output.producer = Some(producer);
             match build_stream(
                 &found,
@@ -520,6 +525,7 @@ impl Output {
                 &cfg.name,
                 device_buffer_frames,
                 Arc::clone(&output.callback),
+                Arc::clone(&output.queue),
                 output.device_channels,
             ) {
                 Ok(stream) => break stream,
@@ -569,8 +575,7 @@ impl Output {
             writes: 0,
             callback: Arc::new(CallbackStats::default()),
             ring_frames: 0,
-            target_frames: None,
-            padded_seen: 0,
+            queue: Arc::new(AtomicUsize::new(0)),
             inline: false,
         }
     }
@@ -629,78 +634,7 @@ impl Output {
         self.writes
     }
 
-    /// Samples the ring can still take, or `None` for a sink (which takes anything and keeps nothing).
-    pub fn free_samples(&self) -> Option<usize> {
-        self.producer.as_ref().map(Producer::slots)
-    }
 
-    /// Frames of room in this output, in the device's channel layout. `None` for a sink.
-    pub fn free_frames(&self) -> Option<usize> {
-        self.free_samples()
-            .map(|free| free / self.device_channels.max(1))
-    }
-
-    /// Frames of audio the ring is kept at, or `None` to fill it to capacity.
-    ///
-    /// The configured value, possibly raised at runtime by [`Self::tune_target`].
-    pub fn target_frames(&self) -> Option<usize> {
-        self.target_frames
-    }
-
-    /// Raises the water level when the device proves the configured one is too thin, and says why.
-    ///
-    /// Two kinds of evidence, both from the device rather than from the config:
-    ///
-    /// * **The chunk it asks for.** A callback takes everything the device has room for (ALSA's
-    ///   `avail`, WASAPI's endpoint free space), so a level below one callback plus a block is padded
-    ///   on *every* callback. The size is learned from the steady-state callbacks because the
-    ///   backends that need this most refuse a fixed buffer in the first place.
-    /// * **A callback that had to be padded at all.** Whatever the cause — one block too thin, the
-    ///   producer a tick late, the endpoint draining further than usual — a gap is the device saying
-    ///   the level is not enough, so the level rises by one block and the next callbacks say whether
-    ///   that was sufficient. One block per gap: a single hiccup must not jump straight to the ring's
-    ///   capacity, and repeated gaps must eventually stop.
-    ///
-    /// Returns the new level and which evidence raised it, so the caller can say so once. Never
-    /// lowers, never exceeds the ring.
-    pub fn tune_target(&mut self, block_frames: usize) -> Option<(usize, &'static str)> {
-        let target = self.target_frames?;
-        let capacity = self.ring_frames.max(block_frames);
-        let mut raised = raised_target(target, self.callback.chunk(), block_frames, capacity);
-        let mut reason = "its callbacks are bigger than the level leaves room for";
-        let starved = self.starved_callbacks();
-        if starved > self.padded_seen {
-            self.padded_seen = starved;
-            raised = raised.saturating_add(block_frames).min(capacity);
-            reason = "a callback was padded, so the level left too little room";
-        }
-        if raised <= target {
-            return None;
-        }
-        self.target_frames = Some(raised);
-        Some((raised, reason))
-    }
-
-    /// Whether the producer should render another block into this destination.
-    ///
-    /// Two questions, not one: there has to be room for a whole block (the producer writes whole
-    /// blocks and a partial write is dropped samples), and the ring has to be *below* its water
-    /// level. Without a water level every free slot is used — the historical controller, which is
-    /// what made the latency the ring's capacity. A sink keeps nothing, so it never holds the
-    /// producer up.
-    pub fn needs_block(&self, block_frames: usize) -> bool {
-        if self.inline {
-            // The device's own callback renders: there is no ring to keep filled, and a producer
-            // writing blocks would have nowhere to put them.
-            return false;
-        }
-        below_watermark(
-            self.free_frames(),
-            self.fill_frames(),
-            block_frames,
-            self.target_frames,
-        )
-    }
 
     /// Producer-side overruns since construction: writes whose whole block could not fit in the
     /// ring. Each event is counted once, regardless of how many samples were dropped. Callback-side
@@ -711,20 +645,6 @@ impl Output {
         self.overruns
     }
 
-    /// `Some(frames)` when the device's callback asks for more frames than the ring can hold.
-    ///
-    /// That is not a tuning preference: the callback gets `avail_frames` from ALSA, so a ring
-    /// smaller than one callback underruns *every* callback, and the padded silence makes the mix
-    /// play slow and broken. The mixer reopens the destination with a ring that fits (see
-    /// [`Sink::tune`]).
-    pub fn ring_shortfall(&self) -> Option<usize> {
-        if !self.is_live() || self.inline {
-            // An inline destination has no ring to be short of: its callback renders instead.
-            return None;
-        }
-        let wanted = self.callback.frames.load(Ordering::Relaxed);
-        shortfall(self.ring_frames, self.block_frames, wanted)
-    }
 
     /// Callbacks that ran out of ring and were padded with silence. A non-zero, growing count means
     /// the mix is gapped: the ring is too small for the device's chunk, or the producer is late.
@@ -747,11 +667,7 @@ impl Output {
     /// Read from the producer side, which is the half that knows: `ring_frames` minus what is still
     /// free. `0` for a sink, which keeps nothing.
     pub fn fill_frames(&self) -> usize {
-        let Some(free) = self.free_samples() else {
-            return 0;
-        };
-        self.ring_frames
-            .saturating_sub(free / self.device_channels.max(1))
+        self.queue.load(Ordering::Relaxed)
     }
 
     /// The device's own playback delay, in frames, as last measured by a callback. `0` before the
@@ -1181,26 +1097,7 @@ fn clamp_device_buffer(requested: usize, supported: &cpal::SupportedBufferSize) 
     frames.min(u32::MAX as usize) as u32
 }
 
-/// Whether a ring of `ring_frames` can serve a callback that asked for `wanted` frames.
-///
-/// One block of slack on top of the callback: the producer writes whole blocks, so a ring that fits
-/// exactly one callback has no room for the next block between callbacks. `wanted == 0` means no
-/// callback has fired yet (nothing to decide).
-fn shortfall(ring_frames: usize, block_frames: usize, wanted: usize) -> Option<usize> {
-    (wanted > 0 && wanted + block_frames > ring_frames).then_some(wanted)
-}
 
-/// The ring to reopen with when a device's callback wanted `wanted` frames: that callback plus four
-/// blocks of slack, never smaller than the configured ring.
-///
-/// The cap is a runaway guard, not a tuning value: a device that wants more than two seconds of
-/// buffer is not a device this engine can play through, and growing forever would eat the session.
-pub(crate) fn grown_ring(wanted: usize, block_frames: usize, configured: usize) -> usize {
-    const MAX_RING_FRAMES: usize = 131_072;
-    (wanted + 4 * block_frames)
-        .max(configured)
-        .min(MAX_RING_FRAMES)
-}
 
 /// Builds and starts the stream. The consumer is moved into the callback, which is why the ring's two
 /// ends are owned rather than shared.
@@ -1216,6 +1113,7 @@ fn build_stream(
     name: &str,
     device_buffer_frames: Option<usize>,
     callback: Arc<CallbackStats>,
+    queue: Arc<AtomicUsize>,
     channels: usize,
 ) -> Result<cpal::Stream, OutputError> {
     let mut stream_config = config.config();
@@ -1237,8 +1135,8 @@ fn build_stream(
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                    stats.record(data.len() / channels);
                     stats.latency(info, sample_rate);
+                    queue.store(consumer.slots() / channels, Ordering::Relaxed);
                     let padded = fill_with_silence_on_underrun(&mut consumer, data);
                     stats.padded(padded);
                 },
@@ -1253,8 +1151,8 @@ fn build_stream(
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
-                    stats.record(data.len() / channels);
                     stats.latency(info, sample_rate);
+                    queue.store(consumer.slots() / channels, Ordering::Relaxed);
                     grow(&mut scratch, data.len());
                     let (buffer, _) = scratch.split_at_mut(data.len());
                     let padded = fill_with_silence_on_underrun(&mut consumer, buffer);
@@ -1273,8 +1171,8 @@ fn build_stream(
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
-                    stats.record(data.len() / channels);
                     stats.latency(info, sample_rate);
+                    queue.store(consumer.slots() / channels, Ordering::Relaxed);
                     grow(&mut scratch, data.len());
                     let (buffer, _) = scratch.split_at_mut(data.len());
                     let padded = fill_with_silence_on_underrun(&mut consumer, buffer);
@@ -1332,7 +1230,6 @@ impl InlineRenderer {
                 ),
             }
         }
-        self.stats.record(data.len() / self.channels);
         self.stats.latency(info, self.sample_rate);
         self.engine.fill(data, self.channels, self.pair, self.gain);
     }
@@ -1474,15 +1371,6 @@ impl Outputs {
         self.items.iter()
     }
 
-    /// Sends one block to every named output. An out-of-range index is skipped rather than panicking
-    /// the audio thread: a mis-typed config should degrade, not kill playback.
-    pub fn write_many(&mut self, indices: &[usize], bus: &Bus) {
-        for index in indices {
-            if let Some(output) = self.items.get_mut(*index) {
-                output.write(bus);
-            }
-        }
-    }
 
     /// Every destination's binding, for `output list`.
     pub fn statuses(&self) -> Vec<OutputStatus> {
@@ -1511,16 +1399,6 @@ impl Outputs {
         self.items.iter_mut()
     }
 
-    /// True when every live destination wants another block: it has room for one, and its ring is
-    /// still below its water level.
-    ///
-    /// The gate the producer paces itself on. A mixer with no outputs (headless, or a unit test)
-    /// always wants a block, which is what lets the producer pace itself on the clock instead of
-    /// deadlocking on a device that will never drain. Waiting for *every* destination is deliberate:
-    /// the slowest device sets the tempo, and the fast side has its water level as slack.
-    pub fn needs_block(&self, block_frames: usize) -> bool {
-        self.iter().all(|output| output.needs_block(block_frames))
-    }
 }
 
 /// Which destinations each bus feeds, by index into [`Outputs`].
@@ -1639,10 +1517,6 @@ impl Sink {
         }
     }
 
-    /// The producer's gate: every destination has room for a block and is below its water level.
-    pub fn needs_block(&self, block_frames: usize) -> bool {
-        self.outputs.needs_block(block_frames)
-    }
 
     /// How many destinations are actually feeding a device.
     pub fn live_count(&self) -> usize {
@@ -1654,6 +1528,49 @@ impl Sink {
         self.outputs.iter().position(Output::is_live)
     }
 
+    /// Hands the clock device's callback one producer end per other live destination.
+    ///
+    /// After this, those destinations are *followers*: their rings are fed by the clock's callback, a
+    /// couple of chunks deep and nudged one frame at a time, instead of by a thread that renders. The
+    /// empty answer is the single-device case — nothing to follow.
+    pub fn take_feeds(&mut self, clock: usize) -> Vec<Feed> {
+        let block = self.block_frames;
+        let mut feeds = Vec::new();
+        for index in 0..self.outputs.len() {
+            if index == clock {
+                continue;
+            }
+            let Some(output) = self.outputs.get_mut(index) else {
+                continue;
+            };
+            if !output.is_live() || output.inline {
+                continue;
+            }
+            let Some(producer) = output.producer.take() else {
+                continue;
+            };
+            let channels = output.device_channels.max(1);
+            let queue = Arc::clone(&output.queue);
+            let capacity = output.ring_frames.max(block);
+            // Two chunks queued, one chunk of dead band: enough that a late clock block cannot empty
+            // the ring, shallow enough that a cue does not lag the mix.
+            let target = (2 * block).min(capacity);
+            feeds.push(Feed {
+                name: output.name.clone(),
+                producer,
+                channels,
+                pair: output.channels,
+                gain: output.gain,
+                capacity_frames: capacity,
+                queue: Arc::clone(&queue),
+                target_frames: target,
+                slack: block,
+                frame: vec![0.0; (block + 1) * channels],
+                counters: FeedCounters::default(),
+            });
+        }
+        feeds
+    }
     /// True when the mix is rendered by a device callback rather than by a producer thread.
     pub fn is_inline(&self) -> bool {
         self.outputs.iter().any(|output| output.inline)
@@ -1679,40 +1596,6 @@ impl Sink {
         output.go_inline(sample_rate, tuning, engine)
     }
 
-    /// Grows a ring the device's callback does not fit in, and raises a water level the device proves
-    /// too thin. Called between blocks by the producer loop.
-    ///
-    /// Both adjustments are one-off — a dropped stream, a number — so the steady state costs a
-    /// handful of atomic reads. The lines are printed once, at the moment of change: this is the only
-    /// place that knows both the device and the reason, and a water level silently raised would look
-    /// like a config that does not work.
-    pub fn tune(&mut self) {
-        self.widen_rings();
-        for index in 0..self.outputs.len() {
-            let Some(output) = self.outputs.get_mut(index) else {
-                continue;
-            };
-            if output.inline {
-                // No ring, so no level to keep: the callback gets what it asks for.
-                continue;
-            }
-            let Some((target, reason)) = output.tune_target(self.block_frames) else {
-                continue;
-            };
-            eprintln!(
-                "[audio] {}: raising the ring's water level to {target} frames ({:.0} ms): {reason}",
-                output.name,
-                target as f64 * 1000.0 / f64::from(self.sample_rate.max(1)),
-            );
-            // Kept in the tuning, so a `refresh` or a ring reopen comes back at the level the device
-            // asked for instead of climbing to it again one callback at a time.
-            self.tuning.target_frames = Some(
-                self.tuning
-                    .target_frames
-                    .map_or(target, |configured| configured.max(target)),
-            );
-        }
-    }
 
     /// Total overruns across every destination: writes whose block did not fit in the ring.
     pub fn overruns(&self) -> u64 {
@@ -1729,78 +1612,7 @@ impl Sink {
         &self.outputs
     }
 
-    /// Grows a destination's ring when the device's callback is bigger than it, and returns the new
-    /// size.
-    ///
-    /// A ring smaller than one device callback underruns on *every* callback: the callback takes
-    /// what is there and ALSA fills the rest with silence, so the mix plays slow and broken rather
-    /// than merely muffled. The size is learned from the callback itself (cpal passes ALSA's
-    /// `avail_frames`), which is the only way to know it: cpal exposes no period, and the paths that
-    /// need this most (dmix/plug behind `sysdefault`) refuse a requested buffer.
-    ///
-    /// The reopen is a cold path — one dropped stream, once per destination — and only the output
-    /// that needs it is touched, so a working cue is not interrupted.
-    fn widen_rings(&mut self) -> Option<usize> {
-        let wanted = self
-            .outputs
-            .iter()
-            .filter_map(Output::ring_shortfall)
-            .max()?;
-        let ring = grown_ring(wanted, self.block_frames, self.tuning.ring_frames);
-        if ring <= self.tuning.ring_frames {
-            if !self.ring_capped {
-                self.ring_capped = true;
-                eprintln!(
-                    "[audio] a device asks for {wanted}-frame callbacks, above the {}-frame ring \
-                     cap; leaving it there (choose another destination)",
-                    self.tuning.ring_frames
-                );
-            }
-            return None;
-        }
-        eprintln!(
-            "[audio] a device asks for {wanted}-frame callbacks; growing the output ring from {} \
-             to {ring} frames ({:.0} ms). Set `ring_frames` in live.toml to make it quiet",
-            self.tuning.ring_frames,
-            ring as f64 * 1000.0 / f64::from(self.sample_rate.max(1)),
-        );
-        self.tuning.ring_frames = ring;
-        // Reopen only the destinations whose ring is too small. The old output is swapped for a sink
-        // first: its stream has to be dropped before the same device can be opened again.
-        for index in 0..self.outputs.len() {
-            if self
-                .outputs
-                .get(index)
-                .and_then(Output::ring_shortfall)
-                .is_none()
-            {
-                continue;
-            }
-            let Some(cfg) = self.config_output(index) else {
-                continue;
-            };
-            let placeholder = Output::sink(&cfg, self.block_frames);
-            let old = self
-                .outputs
-                .get_mut(index)
-                .map(|slot| std::mem::replace(slot, placeholder));
-            drop(old); // frees the device channel pair before we ask for it again
-            match Output::open_with(&cfg, self.sample_rate, self.block_frames, self.tuning) {
-                Ok(output) => {
-                    if let Some(slot) = self.outputs.get_mut(index) {
-                        *slot = output;
-                    }
-                }
-                Err(err) => eprintln!("[audio] {}: reopen for a bigger ring failed: {err}", cfg.name),
-            }
-        }
-        Some(ring)
-    }
 
-    /// The config entry for destination `index`, cloned so the output can be dropped and reopened.
-    fn config_output(&self, index: usize) -> Option<OutputConfig> {
-        self.configs.get(index).cloned()
-    }
 }
 
 /// What opening a config's destinations produced: the devices, and the routing they allow.
@@ -1968,8 +1780,6 @@ mod tests {
         assert_eq!(out.fill_frames(), 0);
         assert_eq!(out.latency_frames(), 0);
         assert_eq!(out.status().ring_frames, 0);
-        assert_eq!(out.target_frames(), None);
-        assert!(out.needs_block(BLOCK_SIZE));
     }
 
     /// The conversion a callback's timestamp goes through. Pinned because a wrong rate there would
@@ -1995,83 +1805,9 @@ mod tests {
         assert_eq!(stats.padded.load(Ordering::Relaxed), 512);
     }
 
-    /// The water level is what the producer paces itself on: room for a block first, then the level.
-    #[test]
-    fn the_water_level_paces_the_producer() {
-        // A sink keeps nothing, so it never holds the producer up whatever the numbers say.
-        assert!(below_watermark(None, 0, 256, Some(1024)));
-        // Fill-to-brim (no level configured): any free slot is used, which is the old controller.
-        assert!(below_watermark(Some(3000), 1096, 256, None));
-        // At the level, stop; a block below it, keep going.
-        assert!(!below_watermark(Some(3000), 1024, 256, Some(1024)));
-        assert!(below_watermark(Some(3000), 1023, 256, Some(1024)));
-        // No room for a whole block is a hard stop, level or no level: a partial write is dropped.
-        assert!(!below_watermark(Some(100), 0, 256, Some(1024)));
-        assert!(!below_watermark(Some(100), 3996, 256, None));
-    }
 
-    /// A level shallower than the device's own chunk is silence, not low latency: it is raised to one
-    /// callback plus two blocks, never lowered, and never past the ring the callback has to fit in.
-    #[test]
-    fn a_water_level_below_the_device_chunk_is_raised() {
-        assert_eq!(raised_target(1024, 0, 256, 4096), 1024, "nothing measured yet");
-        assert_eq!(
-            raised_target(1024, 1102, 256, 4096),
-            1614,
-            "one ALSA period plus two blocks"
-        );
-        assert_eq!(raised_target(1024, 5000, 256, 2048), 2048, "never past the ring");
-        assert_eq!(raised_target(3000, 1102, 256, 4096), 3000, "never lowered");
-    }
 
-    /// A padded callback is the device saying the level is too thin: it rises by one block, once per
-    /// gap — not straight to the ring's capacity, and not again for the same gap.
-    #[test]
-    fn a_padded_callback_raises_the_level_by_one_block() {
-        // The arithmetic does not care whether a device is behind the output, so a sink-shaped
-        // `Output` is the cheapest way to hold the counters.
-        let mut out = Output::null(0, BLOCK_SIZE);
-        out.ring_frames = 4096;
-        out.target_frames = Some(512);
-        out.callback.started.store(true, Ordering::Relaxed);
-        out.callback.padded(64);
-        assert_eq!(
-            out.tune_target(BLOCK_SIZE),
-            Some((
-                512 + BLOCK_SIZE,
-                "a callback was padded, so the level left too little room"
-            ))
-        );
-        // The same gap must not raise it again on the next producer pass.
-        assert_eq!(out.tune_target(BLOCK_SIZE), None);
-        out.callback.padded(64);
-        assert_eq!(
-            out.tune_target(BLOCK_SIZE).map(|(target, _)| target),
-            Some(768 + BLOCK_SIZE)
-        );
-        // The ring capacity is the ceiling: padding cannot grow the level past it.
-        out.target_frames = Some(4096);
-        out.callback.padded(64);
-        assert_eq!(out.tune_target(BLOCK_SIZE), None);
-        assert_eq!(out.target_frames(), Some(4096));
-    }
 
-    /// The first callback after `play` asks for the device's whole buffer rather than its steady
-    /// chunk; sizing the *ring* for it would pin the latency at that buffer for the life of the
-    /// stream. The water level is a different question — it has to hold one callback, and that
-    /// first chunk is the largest one the device can ever ask for, so it is kept for that.
-    #[test]
-    fn the_first_callback_sizes_the_level_but_not_the_ring() {
-        let stats = CallbackStats::default();
-        stats.record(4410); // ALSA's default buffer, asked for once right after `play`
-        assert_eq!(stats.frames.load(Ordering::Relaxed), 0);
-        assert_eq!(stats.chunk(), 4410, "the level has to hold it");
-        stats.record(1102);
-        assert_eq!(stats.frames.load(Ordering::Relaxed), 1102);
-        assert_eq!(stats.chunk(), 4410, "the first one is still the upper bound");
-        stats.record(1200);
-        assert_eq!(stats.frames.load(Ordering::Relaxed), 1200, "a running maximum");
-    }
 
     #[test]
     fn outputs_are_addressed_by_position() {
@@ -2080,19 +1816,28 @@ mod tests {
         assert_eq!(set.push(Output::null(0, BLOCK_SIZE)), 0);
         assert_eq!(set.push(Output::null(1, BLOCK_SIZE)), 1);
         assert_eq!(set.len(), 2);
-        set.write_many(&[0, 1, 99], &bus(0.5, 0.5));
-        assert_eq!(set.writes(), 2);
         assert_eq!(set.get(1).unwrap().name, "null");
         assert!(set.get(2).is_none());
-        // No outputs and no targets is a no-op, not an error.
-        let mut empty = Outputs::new();
-        empty.write_many(&[], &bus(1.0, 1.0));
-        assert_eq!(empty.writes(), 0);
-        assert_eq!(empty.latency_frames(), 0);
         // Nothing here feeds a device, so nothing has a latency to aggregate.
         assert_eq!(set.latency_frames(), 0);
+        let empty = Outputs::new();
+        assert_eq!(empty.latency_frames(), 0);
     }
 
+    /// The drift controller is the whole point of the follower FIFO: a level inside the dead band is
+    /// left alone, and outside it the level is pulled back one frame at a time — the correction that
+    /// keeps two sound cards in step without ever dropping a block.
+    #[test]
+    fn the_drift_controller_pulls_the_level_back_one_frame() {
+        // 100 ppm of skew is 0.026 frames per 256-frame block: most blocks need nothing at all.
+        assert_eq!(drift_nudge(1024, 1024, 256), Nudge::None);
+        assert_eq!(drift_nudge(1152, 1024, 256), Nudge::None, "inside the band");
+        assert_eq!(drift_nudge(1281, 1024, 256), Nudge::Drop, "too far ahead");
+        assert_eq!(drift_nudge(767, 1024, 256), Nudge::Hold, "too far behind");
+        // The band is inclusive at both edges, so a level exactly on it is not corrected.
+        assert_eq!(drift_nudge(1280, 1024, 256), Nudge::None);
+        assert_eq!(drift_nudge(768, 1024, 256), Nudge::None);
+    }
     /// A device pattern is a name substring, or an index when it is all digits. The rule is pure so
     /// it can be pinned without a sound card.
     #[test]
@@ -2172,28 +1917,7 @@ mod tests {
         }
     }
 
-    /// A device whose callback is bigger than the ring starves on every callback: the mix plays
-    /// slow and broken. The check has to fire on the callback size, not on the configured ring.
-    #[test]
-    fn a_callback_bigger_than_the_ring_asks_for_a_bigger_ring() {
-        // The PCH measurement that started this: 1024-frame ring, ~2032-frame callbacks.
-        assert_eq!(shortfall(1024, 256, 2032), Some(2032));
-        assert_eq!(shortfall(1024, 256, 768), None, "fits with slack");
-        assert_eq!(shortfall(1024, 256, 0), None, "no callback yet");
-        assert_eq!(
-            shortfall(1024, 256, 769),
-            Some(769),
-            "exactly a callback but no room for the next block"
-        );
-    }
 
-    #[test]
-    fn the_grown_ring_holds_the_callback_and_never_shrinks_below_the_config() {
-        assert_eq!(grown_ring(2032, 256, 1024), 2032 + 1024);
-        assert_eq!(grown_ring(512, 256, 4096), 4096, "never shrinks");
-        // A pathological device cannot make the engine allocate unlimited frames.
-        assert_eq!(grown_ring(usize::MAX / 2, 256, 1024), 131_072);
-    }
 
     /// A destination that is configured but unavailable is a *state*, not a failed build: the mixer
     /// still comes up, the output is listed, and `refresh` reports it again.

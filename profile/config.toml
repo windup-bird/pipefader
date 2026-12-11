@@ -96,10 +96,10 @@ channels = [2, 3]
 # Machine settings. Omitted keys take the built-in defaults.
 # [live.audio]
 # sample_rate = 44100
-# ring_frames = 4096          # capacity: the most one device callback may take in one go
-# target_frames = 1024        # the fill the producer stops at — this is the latency you hear
-# prefill_frames = 2048       # silence pushed in before the stream starts
-# device_buffer_frames = 512  # the backend's own buffer; omitted = its default (ALSA: 100 ms)
+# device_buffer_frames = 256  # the latency knob. The clock device renders inside its own callback,
+#                             # so this plus the device's own delay is what a listener hears; omitted
+#                             # = the backend default (ALSA: 100 ms, WASAPI shared: ~22 ms)
+# ring_frames = 4096          # capacity of the FIFO a *follower* device drains (a few chunks are used)
 # [live.keylock]
 # block = 2048
 # [live.stems]

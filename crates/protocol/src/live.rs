@@ -60,26 +60,12 @@ pub struct AudioSettings {
     /// Output ring capacity in frames: the most a device callback may take in one go. Not a latency
     /// setting — `target_frames` is. A ring only has to hold one device callback plus a block.
     pub ring_frames: usize,
-    /// Frames of silence written into each ring before its stream starts.
-    pub prefill_frames: usize,
-    /// Device buffer in frames, handed to cpal as `BufferSize::Fixed`. `None` keeps the backend
-    /// default (on ALSA: 25 ms period / 100 ms buffer), which is the wrong default for a DJ tool
-    /// but the only one guaranteed to open on every device. `Some(n)` asks for an n-frame buffer;
-    /// ALSA uses `n / 4` as its period and the backend may clamp `n` to its own range, so `Some(512)`
-    /// is roughly a 2.9 ms period / 11.6 ms buffer at 44.1 kHz — 22 ms on WASAPI's shared mode,
-    /// which will not go below its engine period.
+    /// Device buffer in frames, handed to cpal as BufferSize::Fixed. None keeps the backend
+    /// default (on ALSA: 25 ms period / 100 ms buffer). This is the latency knob that is left: the
+    /// clock device renders inside its own callback, so what a listener pays is the device's buffer
+    /// plus the FIFO a follower keeps. Some(256) is ~5.3 ms at 48 kHz on an hw: PCM; shared
+    /// backends clamp it up to their own period (WASAPI shared is ~22 ms).
     pub device_buffer_frames: Option<usize>,
-    /// Frames of audio the output rings are kept at, or `None` to fill them to capacity.
-    ///
-    /// This is the latency a listener pays: the producer stops writing once a ring holds this much,
-    /// so what they hear is a few blocks instead of the whole ring. The historical `None` is the
-    /// fill-to-brim controller, which made the latency the ring's capacity.
-    ///
-    /// It cannot go below one device callback plus a block — a callback takes everything the device
-    /// has room for, so a shallower ring is padded with silence on every callback. The engine raises
-    /// the value to that floor when it learns the device's chunk size and says so once, so a too-small
-    /// number is audible as a line in the log rather than as a mystery.
-    pub target_frames: Option<usize>,
 }
 
 impl Default for AudioSettings {
@@ -87,9 +73,7 @@ impl Default for AudioSettings {
         Self {
             sample_rate: DEFAULT_SAMPLE_RATE,
             ring_frames: DEFAULT_RING_FRAMES,
-            prefill_frames: DEFAULT_PREFILL_FRAMES,
             device_buffer_frames: None,
-            target_frames: None,
         }
     }
 }
@@ -236,14 +220,6 @@ impl LiveConfig {
             audio.sample_rate = DEFAULT_SAMPLE_RATE;
         }
         audio.ring_frames = audio.ring_frames.clamp(MIN_RING_FRAMES, MAX_RING_FRAMES);
-        audio.prefill_frames = audio.prefill_frames.min(audio.ring_frames / 2);
-        // A water level above the capacity could never be reached; one of zero would mean "render
-        // nothing", so both are reduced to what the ring can hold. The engine raises it further to
-        // the device's own chunk size at runtime, which a file cannot know.
-        audio.target_frames = audio
-            .target_frames
-            .filter(|frames| *frames > 0)
-            .map(|frames| frames.min(audio.ring_frames));
         // `0` is the file's spelling of "backend default", not a request for a zero-frame buffer.
         audio.device_buffer_frames = audio
             .device_buffer_frames
@@ -284,14 +260,9 @@ impl LiveConfig {
     pub fn report(&self) -> Vec<String> {
         vec![
             format!(
-                "audio  sample_rate {}Hz  ring {} frames  target {}  prefill {} frames  device buffer {}",
+                "audio  sample_rate {}Hz  follower fifo {} frames  device buffer {}",
                 self.audio.sample_rate,
                 self.audio.ring_frames,
-                match self.audio.target_frames {
-                    Some(frames) => format!("{frames} frames"),
-                    None => "full (ring capacity)".to_owned(),
-                },
-                self.audio.prefill_frames,
                 match self.audio.device_buffer_frames {
                     Some(frames) => format!("{frames} frames"),
                     None => "backend default".to_owned(),
@@ -339,45 +310,15 @@ mod tests {
     fn the_defaults_are_the_documented_ones() {
         let live = LiveConfig::default();
         assert_eq!(live.audio.sample_rate, DEFAULT_SAMPLE_RATE);
-        assert_eq!(live.audio.ring_frames, DEFAULT_RING_FRAMES);
+        assert_eq!(live.audio.ring_frames, DEFAULT_RING_FRAMES, "follower FIFO capacity");
         assert_eq!(live.audio.device_buffer_frames, None, "the backend default is the safe default");
-        assert_eq!(
-            live.audio.target_frames, None,
-            "fill-to-brim stays the default until a machine is measured"
-        );
         assert_eq!(live.keylock, KeylockSettings::default());
         assert_eq!(live.stems.provider, "cpu", "a machine without a GPU never needs a flag");
 
         assert_eq!(live.report().len(), 3);
         assert!(live.report()[0].contains("44100Hz"));
         assert!(live.report()[0].contains("device buffer backend default"));
-        assert!(live.report()[0].contains("target full (ring capacity)"));
         assert!(live.report()[1].contains("keylock block 2048 interval 512"));
-    }
-
-    /// The water level is clamped to what the ring can hold; `0` is the file's spelling of "no
-    /// level", not a ring that never gets a block.
-    #[test]
-    fn a_water_level_is_clamped_to_the_ring() {
-        let deep = LiveConfig {
-            audio: AudioSettings {
-                ring_frames: 1024,
-                target_frames: Some(99_999),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-        .sanitised();
-        assert_eq!(deep.audio.target_frames, Some(1024));
-        let off = LiveConfig {
-            audio: AudioSettings {
-                target_frames: Some(0),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-        .sanitised();
-        assert_eq!(off.audio.target_frames, None, "zero means no level, not no audio");
     }
 
     #[test]
@@ -386,9 +327,7 @@ mod tests {
             audio: AudioSettings {
                 sample_rate: 7,
                 ring_frames: 99,
-                prefill_frames: 999_999,
                 device_buffer_frames: Some(1),
-                target_frames: Some(99_999),
             },
             keylock: KeylockSettings {
                 block: 3_000,
@@ -404,12 +343,6 @@ mod tests {
         .sanitised();
         assert_eq!(live.audio.sample_rate, DEFAULT_SAMPLE_RATE, "an impossible rate is replaced");
         assert_eq!(live.audio.ring_frames, MIN_RING_FRAMES, "clamped up");
-        assert_eq!(
-            live.audio.target_frames,
-            Some(MIN_RING_FRAMES),
-            "a water level past the ring is clamped to it"
-        );
-        assert!(live.audio.prefill_frames <= live.audio.ring_frames / 2, "prefill cannot fill the ring");
         assert_eq!(
             live.audio.device_buffer_frames,
             Some(MIN_DEVICE_BUFFER_FRAMES),
@@ -442,8 +375,6 @@ mod tests {
             .threads,
             0
         );
-        // A negative chunk is nonsense, and the safe reading of nonsense is "whole track" rather
-        // than "a hundred tiny chunks".
         assert_eq!(live.stems.model, "htdemucs");
         assert!(live.keylock.block.is_power_of_two());
         assert!(live.keylock.interval.is_power_of_two());

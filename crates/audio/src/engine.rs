@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use protocol::{Command, CommandResponse, DeckId, Shared};
 
 use crate::mixer::output::map_block;
-use crate::mixer::Mixer;
+use crate::mixer::{Feed, Mixer};
 use crate::pipeline::Meters;
 use crate::sync::SyncGroup;
 use crate::BLOCK_SIZE;
@@ -66,6 +66,8 @@ pub struct Engine {
     /// Frames of that block already handed out, and how many it holds.
     cursor: usize,
     filled: usize,
+    /// Destinations whose device is not the clock: each rendered block is published into one of these.
+    feeds: Vec<Feed>,
 }
 
 impl Engine {
@@ -84,7 +86,13 @@ impl Engine {
             right: vec![0.0; BLOCK_SIZE],
             cursor: 0,
             filled: 0,
+            feeds: Vec::new(),
         }
+    }
+
+    /// Takes the follower destinations' rings: what this callback publishes into besides its own device.
+    pub fn add_feeds(&mut self, feeds: Vec<Feed>) {
+        self.feeds = feeds;
     }
 
     /// Gives the mixer back, for a caller that decided not to render inline after all.
@@ -136,6 +144,9 @@ impl Engine {
         let frames = sum.frames().min(BLOCK_SIZE);
         self.left[..frames].copy_from_slice(&sum.l[..frames]);
         self.right[..frames].copy_from_slice(&sum.r[..frames]);
+        for feed in &mut self.feeds {
+            feed.publish(&self.left[..frames], &self.right[..frames]);
+        }
         self.cursor = 0;
         self.filled = frames;
     }

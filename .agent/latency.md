@@ -52,6 +52,9 @@ Stage 3 才上 Mixxx 模型：clock-ref 设备在回调里跑 `Mixer::process`�
 
 下一步是把 mixer 真正搬进回调的那些边角补完：`Engine` 交还（refresh/reload 不用重启）、副设备 FIFO、`Engine::fill` 里 `BLOCK_SIZE` 之外的块长（现在是按 256 帧渲染再切给任意长度，够用但多一层拷贝）。
 
+多设备的做法已经换成“一个时钟设备 + 从设备 FIFO”：`Sink::take_feeds(clock)` 把其他每个在响的目的地的**生产者端**（`Feed`）交给时钟设备的回调，回调每渲染一块就往里发布一份；从设备的回调照常从自己的环里取，`drift_nudge` 按水位一帧一帧地补/丢（死区 = 一个 block，目标 = 两个 block），所以从设备只多十几个 ms、而且和主设备不漂。环那条路（`needs_block`/水位/`widen`）已经删掉，只有“没有任何设备在响”时才留一个按墙钟渲染的 `headless_loop`（decks、sync、效果照跑，只是没有输出）。`[live.audio]` 相应只剩 `sample_rate`、`device_buffer_frames` 和从设备 FIFO 的 `ring_frames`。
+
+还没做：同一张 4 通道声卡上的 main+cue 现在还是两条流（一个当时钟、另一个当 follower，多付一个 FIFO），把它们合成一条多通道流是下一步；inline 模式下 `output refresh`/`mixer reload` 仍然要重启；WASAPI exclusive / AAudio 低延迟见下面 Stage 4。
 Stage 4 是驱动层和采集，三件都不在当前环境里可验证，所以先写清卡点：
 
 WASAPI exclusive 是这里面唯一能在本机（Windows + Realtek）做和量的：cpal 0.15 只走 shared mode，要 exclusive 就得自己开 `IAudioClient`（`AUDCLNT_SHAREMODE_EXCLUSIVE` + `EVENTCALLBACK` + 设备支持的 WAVEFORMATEXTENSIBLE），再用一个事件线程按 `GetCurrentPadding`/`Render` 喂数据。验收方式：`output list` 的 `lat` 要落到 `device_buffer_frames / 采样率`（256 帧 ≈ 5.3ms），播放头实时推进，两个 deck + keylock 不掉拍。shared mode 现在报的 10ms 是 cpal 估算的端点延迟，exclusive 之后自己要按“已排队帧数 / 采样率”算，这个数才有意义。

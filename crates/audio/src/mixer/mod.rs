@@ -35,7 +35,8 @@ pub use config::{
 };
 pub use protocol::{OutputRole, OutputState, OutputStatus};
 pub use output::{
-    output_devices, DeviceInfo, Output, OutputError, OutputId, OutputTuning, Outputs, Routes, Sink,
+    drift_nudge, output_devices, DeviceInfo, Feed, FeedCounters, Nudge, Output, OutputError, OutputId,
+    OutputTuning, Outputs, Routes, Sink,
 };
 
 use protocol::{
