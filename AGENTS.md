@@ -27,6 +27,6 @@
 桌面（Windows / Linux）、Android APK、termux chroot 的构建命令分别在 `.agent/dev-windows.md`、`.agent/dev-linux.md`、`.agent/dev-termux.md`。Android 平台本身的限制、权限和已知坑见 `.agent/android.md`。改了 `crates/bridge/src/api.rs` 才重跑 FRB codegen。
 
 ## 文档
-`.agent/` 是给 agent 看的现状文档：`project.md` 讲目标，`architecture.md` 讲分层、数据流、平台差异落点、配置和日志，`flutter.md` / `ui.md` / `audio.md` / `midi.md` / `library.md` / `android.md` / `latency.md` 讲各自那一块，环境文档是 `dev-windows.md` / `dev-linux.md` / `dev-termux.md`，变量清单在 `env.md`。环境变量只从 `scripts/env.ps1`、`scripts/env.fish`、`scripts/env.sh` 里来，命令示例不要再手写一长串 env。`bugs.md` 和 `user-plan/` 是我写的，不要动。这些文档供 agent 自查，简明扼要，节省 token；旧的方案稿和过期计划直接删，不在这里堆历史。
+`.agent/` 是给 agent 看的现状文档：`project.md` 讲目标，`architecture.md` 讲分层、数据流、平台差异落点、配置和日志，`flutter.md` / `ui.md` / `audio.md` / `midi.md` / `library.md` / `android.md` / `latency.md` 讲各自那一块，环境文档是 `dev-windows.md` / `dev-linux.md` / `dev-termux.md`，变量清单在 `env.md`。环境变量只来自机器上持久化的用户级配置，命令示例不要手写一长串 env。`bugs.md` 和 `user-plan/` 是我写的，不要动。这些文档供 agent 自查，简明扼要，节省 token；旧的方案稿和过期计划直接删，不在这里堆历史。
 
 不要主动更新 README、docs、wiki，除非我明确要求。需要写时用自然段说清楚，简明扼要，别铺开分点列表和表格，加粗能不用就不用。读起来像人写的笔记，不要像模板生成的说明书。
