@@ -28,7 +28,7 @@ use protocol::{Command, CommandResponse, DeckId, DeckState, KeylockSettings, Sha
 
 use crate::deck::Deck;
 use crate::mixer::config::{MixerConfig, MixerError};
-use crate::mixer::{Mixer, OutputError};
+use crate::mixer::{Mixer, OutputError, Sink};
 use crate::sync::SyncGroup;
 use crate::BLOCK_SIZE;
 use crate::SAMPLE_RATE;
@@ -227,7 +227,9 @@ impl AudioPipeline {
                         None
                     }
                 };
-                let mut mixer = match Mixer::with_tuning(thread_cfg, sample_rate, tuning.into()) {
+                // The devices open first: their answers decide the routing the mixer is built with.
+                let (sink, routes) = Sink::open(&thread_cfg, sample_rate, BLOCK_SIZE, tuning.into());
+                let mut mixer = match Mixer::with_routes(thread_cfg, sample_rate, routes) {
                     Ok(mixer) => mixer,
                     Err(err) => {
                         let _ = boot_tx.send(Err(err.into()));
@@ -238,6 +240,7 @@ impl AudioPipeline {
                 let _ = boot_tx.send(Ok(()));
                 Self::producer_loop(
                     mixer,
+                    sink,
                     SyncGroup::default(),
                     cmd_rx,
                     query_rx,
@@ -327,6 +330,7 @@ impl AudioPipeline {
     /// on another thread can only ever ask via a query, which is answered between blocks.
     fn producer_loop(
         mut mixer: Mixer,
+        mut sink: Sink,
         mut sync: SyncGroup,
         cmd_rx: Receiver<Command>,
         query_rx: Receiver<(Query, Sender<QueryResponse>)>,
@@ -343,7 +347,7 @@ impl AudioPipeline {
                 match cmd_rx.try_recv() {
                     Ok(Command::Quit) => quit = true,
                     Ok(command) => {
-                        if let Some(response) = route(&mut mixer, &mut sync, command) {
+                        if let Some(response) = route(&mut mixer, &mut sink, &mut sync, command) {
                             if resp_tx.send(response).is_err() {
                                 return; // nobody left to answer
                             }
@@ -354,17 +358,17 @@ impl AudioPipeline {
                         // does after `start` is ask how many channels the engine owns, and a
                         // query drained only on command arrival would sit unanswered until
                         // something else happened. So drain here too, on the way out.
-                        drain_queries(&mut mixer, &query_rx);
+                        drain_queries(&mut mixer, &sink, &query_rx);
                         break;
                     }
                     // Nobody left sending: stop rather than spin.
                     Err(TryRecvError::Disconnected) => return,
                 }
                 // Queries are non-urgent but must not starve behind a command burst.
-                drain_queries(&mut mixer, &query_rx);
+                drain_queries(&mut mixer, &sink, &query_rx);
             }
             if quit {
-                drain_queries(&mut mixer, &query_rx);
+                drain_queries(&mut mixer, &sink, &query_rx);
                 let _ = resp_tx.send(CommandResponse::Ok);
                 return;
             }
@@ -377,7 +381,7 @@ impl AudioPipeline {
             // "Room for a block" is the floor; a configured water level is the ceiling on top of it.
             // Waiting for a *whole* ring to empty is what made the latency the ring's capacity, so
             // with `target_frames` set the producer stops at the level instead.
-            if !mixer.outputs().needs_block(BLOCK_SIZE) {
+            if !sink.needs_block(BLOCK_SIZE) {
                 sleep_until_next(started, pace);
                 continue;
             }
@@ -386,11 +390,13 @@ impl AudioPipeline {
             sync.prepare(&mut mixer);
             let ctx = mixer.make_ctx(sample_rate);
             mixer.process(&ctx);
+            // Render, then deliver: the mixer touches no device, the sink does nothing else.
+            sink.deliver(&mixer);
             // A device that asked for a bigger chunk than our ring holds underruns on every
             // callback (the mix crawls, padded with silence). The callback records its size; growing
             // the ring is a one-off reopen, and a no-op once it fits. The same pass raises a water
             // level the device's callback would starve under.
-            mixer.tune_outputs();
+            sink.tune();
             sleep_until_next(started, pace);
         }
     }
@@ -412,7 +418,11 @@ impl Drop for AudioPipeline {
     }
 }
 
-fn drain_queries(mixer: &mut Mixer, rx: &Receiver<(Query, Sender<QueryResponse>)>) {
+fn drain_queries(
+    mixer: &mut Mixer,
+    sink: &Sink,
+    rx: &Receiver<(Query, Sender<QueryResponse>)>,
+) {
     while let Ok((query, answer)) = rx.try_recv() {
         let response = match query {
             Query::DeckSource(deck_id) => {
@@ -427,8 +437,7 @@ fn drain_queries(mixer: &mut Mixer, rx: &Receiver<(Query, Sender<QueryResponse>)
                 master_peak: mixer.master_peak(),
                 cue_peak: mixer.cue_peak(),
                 master_reduction_db: mixer.master_reduction_db(),
-                // `Outputs` has no aggregate today; summing here keeps the change to this file.
-                overruns: mixer.outputs().iter().map(|output| output.overruns()).sum(),
+                overruns: sink.overruns(),
                 deck_peaks: (0..mixer.channel_count())
                     .map(|index| mixer.channel(index).map_or(0.0, |channel| channel.peak()))
                     .collect(),
@@ -447,7 +456,7 @@ fn drain_queries(mixer: &mut Mixer, rx: &Receiver<(Query, Sender<QueryResponse>)
                     .collect(),
                 // Measured, not configured: a front-end showing this is showing what the device
                 // last reported, which is the whole point of the latency work.
-                latency_frames: mixer.outputs().latency_frames(),
+                latency_frames: sink.latency_frames(),
             }),
         };
         // A dropped receiver means the caller gave up; not an error here.
@@ -468,7 +477,12 @@ fn sleep_until_next(started: Instant, pace: Duration) {
 ///
 /// Transport commands go to the deck inside a channel; FX commands are the mixer's own business.
 /// `Quit` is handled by the loop, so it never reaches here.
-fn route(mixer: &mut Mixer, sync: &mut SyncGroup, command: Command) -> Option<CommandResponse> {
+fn route(
+    mixer: &mut Mixer,
+    sink: &mut Sink,
+    sync: &mut SyncGroup,
+    command: Command,
+) -> Option<CommandResponse> {
     use Command::*;
     match command {
         Load {
@@ -573,11 +587,21 @@ fn route(mixer: &mut Mixer, sync: &mut SyncGroup, command: Command) -> Option<Co
             Err(err) => error(err),
         }),
         Output { op } => Some(match op {
-            protocol::OutputOp::List => CommandResponse::Outputs(mixer.output_statuses()),
-            protocol::OutputOp::Refresh => CommandResponse::Outputs(mixer.refresh_outputs()),
+            protocol::OutputOp::List => CommandResponse::Outputs(sink.statuses()),
+            protocol::OutputOp::Refresh => {
+                let (statuses, routes) = sink.refresh(mixer.config());
+                mixer.set_routes(routes);
+                CommandResponse::Outputs(statuses)
+            }
         }),
         MixerReload { text } => Some(match mixer.reload(&text) {
-            Ok(outputs) => CommandResponse::Outputs(outputs),
+            Ok(()) => {
+                // The new topology brings new destinations: reopen them and re-route the buses by
+                // whichever of them the devices allow.
+                let (statuses, routes) = sink.refresh(mixer.config());
+                mixer.set_routes(routes);
+                CommandResponse::Outputs(statuses)
+            }
             Err(err) => error(format!("reload: {}", err.message())),
         }),
         Stem { deck_id, op } => Some(match mixer.apply_stem(deck_id, op) {

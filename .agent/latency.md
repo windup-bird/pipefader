@@ -44,6 +44,10 @@ Stage 2 做完了：`target_frames` 水位、`needs_block` 的门、水位自学
 
 Stage 3 才上 Mixxx 模型：clock-ref 设备在回调里跑 `Mixer::process`，生产者线程降级成准备线程（`Deck::new`、解码、分析留在外面，deck 通过无锁槽交接，旧 Arc 回传给准备线程释放），副设备用 2–3 chunk FIFO 加漂移补偿，延迟落到设备 period（2.9–5ms）。
 
+已经走了第一步：`Mixer` 不再持有设备，`Sink`（在 `mixer/output.rs`）单独拥有 `Outputs`、`OutputTuning`、`sample_rate` 和开流/撑环/水位那套逻辑；一个 block 出来是 `mixer.process(&ctx)` 之后 `sink.deliver(&mixer)`。路由（`Routes`，哪条 bus 去哪个目的地下标）也从设备那一半里分出来：`Sink::open`/`refresh` 报告设备允许的路由，`Mixer::with_routes` 接收它，`reload` 只重建 DSP、由调用方再开设备。这样 DSP 可以独立于 stream 被任何线程拥有，是“把回调塞进声卡”的前置条件。
+
+下一步是把 mixer 真正搬进回调：`Output` 的 trampoline 换成一个渲染闭包，`Sink::open` 收下 mixer（或一个能拿到它的句柄），命令从“生产者线程直接改混音器”改成无锁队列——准备好素材（`Load` 的 `Deck`、FX 链、stem 数据）在生产者线程做，回调只做 swap；这一步之前 `route()` 里所有会分配的分支都要先改成“准备 + 应用”两段。
+
 Stage 4 是驱动层和采集：WASAPI exclusive、PipeWire 后端、AAudio 低延迟路径，以及和输出同钟的输入路径，这是 DVS 的前提。
 
 每一步都用 underruns 计数和环水位验收，别拿听感当唯一标准。

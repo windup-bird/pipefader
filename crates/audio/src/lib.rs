@@ -30,7 +30,7 @@ pub use mixer::{
     output_devices, reference_toml, silent_test_channel, simple_dj, Bus, Channel, ChannelConfig,
     CrossfaderConfig, CrossfaderCurve, CueMixConfig, CueTap, DeviceInfo, EqConfig,
     MasterBus, Mixer, MixerConfig, MixerError, Output, OutputConfig, OutputError, OutputId,
-    OutputRole, OutputState, OutputStatus, Outputs,
+    OutputRole, OutputState, OutputStatus, Outputs, Routes, Sink,
 };
 pub use pipeline::{AudioPipeline, AudioTuning, ChannelLevels, Meters, PipelineError};
 pub use ringbuf::AudioRingBuffer;

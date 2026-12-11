@@ -15,8 +15,9 @@
 //!   unconditionally, so a config cannot remove it by naming a bad FX list. Its ceiling is
 //!   configurable through `[mixer.limiter] ceiling_db`; the stage itself is part of the topology.
 //!
-//! [`Mixer::process`] touches no device, which is what makes it unit-testable: build a mixer with
-//! `outputs: vec![]` and inspect the buses.
+//! [`Mixer::process`] touches no device — [`Sink`] owns those and writes the buses out
+//! ([`Sink::deliver`]) — which is what makes the mixer unit-testable and lets the DSP live in
+//! whichever thread renders it.
 
 mod bus;
 mod channel;
@@ -34,7 +35,7 @@ pub use config::{
 };
 pub use protocol::{OutputRole, OutputState, OutputStatus};
 pub use output::{
-    output_devices, DeviceInfo, Output, OutputError, OutputId, OutputTuning, Outputs,
+    output_devices, DeviceInfo, Output, OutputError, OutputId, OutputTuning, Outputs, Routes, Sink,
 };
 
 use protocol::{
@@ -50,7 +51,7 @@ use crate::BLOCK_SIZE;
 #[cfg(test)]
 use crate::SAMPLE_RATE;
 
-/// The summed destination. `outputs` names entries in [`Mixer::outputs`].
+/// The summed destination. `outputs` names entries in the sink's [`Outputs`].
 pub struct MasterBus {
     /// The running sum of every channel, post-crossfader.
     pub sum: Bus,
@@ -81,23 +82,19 @@ pub struct CueBus {
 /// hard cut on the master lands when the hand says so.
 const MASTER_TAU: f32 = 0.01;
 
-/// The mixer: every channel, both buses, every output.
+/// The mixer: every channel, both buses, and which destination index each bus feeds.
+///
+/// No devices here: [`Sink`] owns those. The split is what lets the DSP be owned by whichever thread
+/// renders it (`Mixer::process` + `Sink::deliver` is one "block out"), which is the step towards
+/// rendering inside the device callback.
 pub struct Mixer {
     channels: Vec<ChannelInner>,
     master: MasterBus,
     cue: CueBus,
-    outputs: Outputs,
     block_frames: usize,
-    /// The topology this mixer was built from. Kept so `output refresh` (and, later, a config
-    /// reload) can re-derive the parts that are not live state, without the front-end having to
-    /// remember the file it passed in.
+    /// The topology this mixer was built from, so a reload can re-derive the routing.
     config: MixerConfig,
     sample_rate: u32,
-    /// Buffer sizes, kept so a reload/refresh opens the same kind of ring.
-    tuning: OutputTuning,
-    /// Set once a device asked for more than the ring cap: the engine stops trying to grow and the
-    /// log says so instead of reopening a stream on every block.
-    ring_capped: bool,
     /// Keylock STFT window from the live config; re-applied to every freshly loaded deck.
     keylock: KeylockSettings,
     /// Auto-gain preference from the live config; the per-track measurement lives on the deck.
@@ -105,28 +102,20 @@ pub struct Mixer {
 }
 
 impl Mixer {
-    /// Builds a mixer from `cfg`, opening every output it names.
+    /// Builds a mixer from `cfg`, routing it by the roles its destinations declare.
     ///
-    /// A single output failing is logged and downgraded to a sink rather than aborting the whole
-    /// engine: losing the headphones should not stop a performance. A *device-less* machine is not a
-    /// failure at all — [`Output::open`] already returns a sink for that. Two outputs that land on
-    /// the same physical device are also resolved here: the server (PipeWire's graph, ALSA's dmix)
-    /// sums two streams with no limiter in sight, so a second stream that would write the *same*
-    /// device channels is dropped and its bus simply goes unrouted — otherwise "main + headphones
-    /// on the default device" plays both buses on top of each other and clips the DAC even though
-    /// the master meter reads −1 dBFS. Disjoint channel pairs on one multi-channel interface are
-    /// allowed: `(0, 1)` can carry main and `(2, 3)` cue without either stream touching the other's
-    /// channels.
+    /// No device is opened: that is [`Sink::open`]'s job, and a caller that renders into a device
+    /// passes the routing it got back to [`Mixer::with_routes`].
     pub fn new(cfg: MixerConfig, sample_rate: u32) -> Result<Self, MixerError> {
-        Self::with_tuning(cfg, sample_rate, OutputTuning::default())
+        let routes = Routes::from_config(&cfg.outputs);
+        Self::with_routes(cfg, sample_rate, routes)
     }
 
-    /// As [`Mixer::new`], with the per-output buffer sizes spelled out (they come from the live
-    /// config).
-    pub fn with_tuning(
+    /// As [`Mixer::new`], with the routing the devices actually allow (see [`Sink::open`]).
+    pub fn with_routes(
         cfg: MixerConfig,
         sample_rate: u32,
-        tuning: OutputTuning,
+        routes: Routes,
     ) -> Result<Self, MixerError> {
         if cfg.channels.is_empty() {
             return Err(MixerError::Empty);
@@ -152,8 +141,6 @@ impl Mixer {
             channels.push(channel);
         }
 
-        let routed = build_outputs(&cfg, sample_rate, block_frames, tuning);
-
         let mut master_fx = build_chain_with_roles(&cfg.master_fx, "masterfx")?;
         master_fx.prepare(sample_rate);
         let mut limiter = build_slot("limiter")?;
@@ -172,7 +159,7 @@ impl Mixer {
                 // Master and cue trims are runtime values; a new mixer starts at unity.
                 fader: Fader::new(0.0, MASTER_TAU),
                 limiter,
-                outputs: routed.master_outputs,
+                outputs: routes.master,
                 peak: 0.0,
             },
             cue: CueBus {
@@ -182,139 +169,29 @@ impl Mixer {
                 blend: cfg.cue.blend,
                 curve: cfg.cue.curve,
                 cut_width: cfg.cue.cut_width,
-                outputs: routed.cue_outputs,
+                outputs: routes.cue,
                 peak: 0.0,
             },
-            outputs: routed.outputs,
             block_frames,
             config: cfg,
             sample_rate,
-            tuning,
-            ring_capped: false,
             keylock: KeylockSettings::default(),
             autogain,
         })
     }
 
+    /// Which destination indices each bus feeds.
+    pub fn routes(&self) -> (&[usize], &[usize]) {
+        (&self.master.outputs, &self.cue.outputs)
+    }
+
+    /// Re-targets the buses, after the devices have ruled on what routing is possible.
+    pub fn set_routes(&mut self, routes: Routes) {
+        self.master.outputs = routes.master;
+        self.cue.outputs = routes.cue;
+    }
+
     /// Re-binds every destination to its device and swaps the streams in.
-    ///
-    /// Every output is reopened, not just the unavailable ones: that is what makes a *changed*
-    /// device take effect (a different card now matching the same pattern, a rate the device started
-    /// reporting). The old streams are dropped first, before the new ones open: opening the
-    /// replacement while the old one still holds the same device channel pair would fail on ALSA.
-    pub fn refresh_outputs(&mut self) -> Vec<OutputStatus> {
-        self.outputs = Outputs::new();
-        let routed = build_outputs(&self.config, self.sample_rate, self.block_frames, self.tuning);
-        self.outputs = routed.outputs;
-        self.master.outputs = routed.master_outputs;
-        self.cue.outputs = routed.cue_outputs;
-        self.outputs.statuses()
-    }
-
-    /// Every destination's binding, for `output list`.
-    pub fn output_statuses(&self) -> Vec<OutputStatus> {
-        self.outputs.statuses()
-    }
-
-    /// Grows a destination's ring when the device's callback is bigger than it, and returns the new
-    /// size. Called between blocks by the producer loop.
-    ///
-    /// A ring smaller than one device callback underruns on *every* callback: the callback takes
-    /// what is there and ALSA fills the rest with silence, so the mix plays slow and broken rather
-    /// than merely muffled. The size is learned from the callback itself (cpal passes ALSA's
-    /// `avail_frames`), which is the only way to know it: cpal exposes no period, and the paths that
-    /// need this most (dmix/plug behind `sysdefault`) refuse a requested buffer.
-    ///
-    /// The reopen is a cold path — one dropped stream, once per destination — and only the output
-    /// that needs it is touched, so a working cue is not interrupted.
-    pub fn widen_output_rings(&mut self) -> Option<usize> {
-        let wanted = self
-            .outputs
-            .iter()
-            .filter_map(Output::ring_shortfall)
-            .max()?;
-        let ring = output::grown_ring(wanted, self.block_frames, self.tuning.ring_frames);
-        if ring <= self.tuning.ring_frames {
-            if !self.ring_capped {
-                self.ring_capped = true;
-                eprintln!(
-                    "[audio] a device asks for {wanted}-frame callbacks, above the {}-frame ring \
-                     cap; leaving it there (choose another destination)",
-                    self.tuning.ring_frames
-                );
-            }
-            return None;
-        }
-        eprintln!(
-            "[audio] a device asks for {wanted}-frame callbacks; growing the output ring from {} \
-             to {ring} frames ({:.0} ms). Set `ring_frames` in live.toml to make it quiet",
-            self.tuning.ring_frames,
-            ring as f64 * 1000.0 / f64::from(self.sample_rate.max(1)),
-        );
-        self.tuning.ring_frames = ring;
-        // Reopen only the destinations whose ring is too small. The old output is swapped for a sink
-        // first: its stream has to be dropped before the same device can be opened again.
-        for index in 0..self.outputs.len() {
-            if self
-                .outputs
-                .get(index)
-                .and_then(Output::ring_shortfall)
-                .is_none()
-            {
-                continue;
-            }
-            let Some(cfg) = self.config.outputs.get(index).cloned() else {
-                continue;
-            };
-            let placeholder = Output::sink(&cfg, self.block_frames);
-            let old = self
-                .outputs
-                .get_mut(index)
-                .map(|slot| std::mem::replace(slot, placeholder));
-            drop(old); // frees the device channel pair before we ask for it again
-            match Output::open_with(&cfg, self.sample_rate, self.block_frames, self.tuning) {
-                Ok(output) => {
-                    if let Some(slot) = self.outputs.get_mut(index) {
-                        *slot = output;
-                    }
-                }
-                Err(err) => eprintln!("[audio] {}: reopen for a bigger ring failed: {err}", cfg.name),
-            }
-        }
-        Some(ring)
-    }
-
-    /// Applies what the devices have taught the engine about themselves: a ring its callback does
-    /// not fit in is grown, and a water level the device proves too thin is raised.
-    ///
-    /// Called between blocks by the producer loop. Both adjustments are one-off — a dropped stream,
-    /// a number — so the steady state costs a handful of atomic reads. The line is printed once, at
-    /// the moment of the change: this is the only place that knows both the device and the reason,
-    /// and a water level silently raised would look like a config that does not work.
-    pub fn tune_outputs(&mut self) {
-        self.widen_output_rings();
-        for index in 0..self.outputs.len() {
-            let Some(output) = self.outputs.get_mut(index) else {
-                continue;
-            };
-            let Some((target, reason)) = output.tune_target(self.block_frames) else {
-                continue;
-            };
-            eprintln!(
-                "[audio] {}: raising the ring's water level to {target} frames ({:.0} ms): {reason}",
-                output.name,
-                target as f64 * 1000.0 / f64::from(self.sample_rate.max(1)),
-            );
-            // Kept in the tuning, so a `refresh` or a ring reopen comes back at the level the device
-            // asked for instead of climbing to it again one callback at a time.
-            self.tuning.target_frames = Some(
-                self.tuning
-                    .target_frames
-                    .map_or(target, |configured| configured.max(target)),
-            );
-        }
-    }
-
     /// The topology this mixer was built from.
     pub fn config(&self) -> &MixerConfig {
         &self.config
@@ -330,7 +207,10 @@ impl Mixer {
     /// Refused wholesale on any error (no channels, an unknown FX name): a half-applied topology
     /// would leave the engine in a state no config file describes. The old chains keep working
     /// until validation has passed.
-    pub fn reload(&mut self, text: &str) -> Result<Vec<OutputStatus>, MixerError> {
+    ///
+    /// Destinations are *not* touched here — they belong to [`Sink`], which the caller reopens with
+    /// the new config and whose routing it then applies with [`Mixer::set_routes`].
+    pub fn reload(&mut self, text: &str) -> Result<(), MixerError> {
         let cfg = MixerConfig::from_toml_str(text)?;
         if cfg.channels.is_empty() {
             return Err(MixerError::Empty);
@@ -374,9 +254,7 @@ impl Mixer {
         self.cue.cut_width = cfg.cue.cut_width;
         self.autogain = cfg.autogain;
         self.config = cfg;
-        // Destinations are the part that most often *needs* a reload (a device that appeared), so
-        // they are rebuilt last and reported.
-        Ok(self.refresh_outputs())
+        Ok(())
     }
 
     /// Overrides the session's auto-gain preference (the config value comes from `[mixer.autogain]`
@@ -493,10 +371,6 @@ impl Mixer {
         self.channels.get_mut(deck_id).map(Channel::deck_mut)
     }
 
-    pub fn outputs(&self) -> &Outputs {
-        &self.outputs
-    }
-
     pub fn master(&self) -> &MasterBus {
         &self.master
     }
@@ -547,7 +421,11 @@ impl Mixer {
         }
     }
 
-    /// Renders one block: clear, channels, master, cue, outputs.
+    /// Renders one block into the two buses: clear, channels, master, cue.
+    ///
+    /// Touches no device: the caller decides where the result goes ([`Sink::deliver`] writes both
+    /// buses to their destinations, one call per block). Keeping the two apart is what lets the DSP
+    /// run in whichever thread renders it.
     ///
     /// Splitting `self` by field is what lets every channel be borrowed mutably in the loop while
     /// the buses are borrowed too — no `RefCell`, no clone, and no lock on the hot path.
@@ -577,21 +455,6 @@ impl Mixer {
         // default) leaves the cue untouched, which is the historical behaviour: headphones carry the
         // cue and nothing else.
         cue.blend_with(&master.sum);
-
-        // Borrowed one field at a time: the route lists are read while the buses are still borrowed,
-        // so no `clone()` of a `Vec` happens on this path.
-        let Mixer { master, cue, outputs, .. } = self;
-        for index in &master.outputs {
-            if let Some(output) = outputs.get_mut(*index) {
-                output.write(&master.sum);
-            }
-        }
-        // A cue is private: it reaches only the outputs its route names, never the main mix.
-        for index in &cue.outputs {
-            if let Some(output) = outputs.get_mut(*index) {
-                output.write(&cue.mix);
-            }
-        }
     }
 
     /// Peak of the last master block, dBFS. Meter and test hook.
@@ -1018,134 +881,11 @@ impl Mixer {
     }
 }
 
-/// The outputs a config names, with the routes that feed them.
-struct RoutedOutputs {
-    outputs: Outputs,
-    master_outputs: Vec<usize>,
-    cue_outputs: Vec<usize>,
-}
 
-/// Opens every destination a config names and works out which bus feeds which.
-///
-/// Split out of `Mixer::new` because `output refresh` needs exactly this again, without touching the
-/// channels: the destinations are the part of a topology that can change under the engine's feet
-/// (a device that is not plugged in yet, a rate a card refuses), while the signal path is not.
 /// Seconds one block covers at `sample_rate`. A free function because both the constructor and a
 /// topology reload need it before a `Mixer` exists / from `&self`.
 fn block_seconds_of(sample_rate: u32) -> f64 {
     BLOCK_SIZE as f64 / f64::from(sample_rate.max(1))
-}
-
-fn build_outputs(
-    cfg: &MixerConfig,
-    sample_rate: u32,
-    block_frames: usize,
-    tuning: OutputTuning,
-) -> RoutedOutputs {
-    let mut opened: Vec<Output> = Vec::with_capacity(cfg.outputs.len());
-    for output_cfg in &cfg.outputs {
-        // `Output::open` only fails when a device claimed to work and then would not build a stream;
-        // everything else (no device, a device that is not there, a rate it refuses) comes back as a
-        // placeholder with a state, and the engine keeps running.
-        match Output::open_with(output_cfg, sample_rate, block_frames, tuning) {
-            Ok(output) => opened.push(output),
-            Err(err) => {
-                eprintln!("[audio] {}: {err}; continuing without it", output_cfg.name);
-                opened.push(Output::sink(output_cfg, block_frames));
-            }
-        }
-    }
-    // One live stream per device *channel pair*. Two logical outputs on the same pair would be
-    // summed by the server outside the limiter, so the later one is downgraded to a sink. A
-    // multi-channel interface may still carry main on `(0, 1)` and cue on `(2, 3)`: the pairs are
-    // disjoint, and each stream writes silence to the channels it does not own.
-    let mut duplicate = vec![false; opened.len()];
-    {
-        let mut streams_on_device =
-            std::collections::HashMap::<String, Vec<(usize, (u16, u16))>>::new();
-        for (index, output) in opened.iter().enumerate() {
-            // A disabled/missing/sink destination owns no channel, so it must not reserve one.
-            if !output.is_live() {
-                continue;
-            }
-            let Some(device) = output.device() else {
-                continue;
-            };
-            let pair = output.channels;
-            let clash = streams_on_device.get(device).and_then(|streams| {
-                streams
-                    .iter()
-                    .find(|(_, existing)| channel_pairs_overlap(pair, *existing))
-                    .copied()
-            });
-            if let Some((first, _)) = clash {
-                eprintln!(
-                    "[audio] {}: `{}` is already on {device} channels {}-{}; dropping this stream \
-                     so the server does not sum two buses outside the limiter \
-                     (give this output its own `device` or a disjoint `channels` pair)",
-                    cfg.outputs[index].name,
-                    cfg.outputs[first].name,
-                    pair.0,
-                    pair.1
-                );
-                duplicate[index] = true;
-            } else {
-                streams_on_device
-                    .entry(device.to_owned())
-                    .or_default()
-                    .push((index, pair));
-            }
-        }
-    }
-    for (index, taken) in duplicate.iter().enumerate() {
-        if *taken {
-            // Replacing the element drops the cpal stream on the spot, freeing the device slot the
-            // duplicate needlessly held.
-            opened[index] = Output::sink(&cfg.outputs[index], block_frames);
-        }
-    }
-    let mut outputs = Outputs::new();
-    for output in opened {
-        outputs.push(output);
-    }
-    // Ids are positional: a config (or a TOML file that omitted them) cannot make two outputs share
-    // an id, and a dropped duplicate does not leave a hole in the numbering.
-    for (index, output) in outputs.items_mut().enumerate() {
-        output.id = index as OutputId;
-    }
-    // Route by role, skipping the duplicates: a `cue` output gets the cue bus, everything else the
-    // mix.
-    let mut master_outputs = Vec::new();
-    let mut cue_outputs = Vec::new();
-    for (index, output_cfg) in cfg.outputs.iter().enumerate() {
-        if duplicate[index] {
-            continue;
-        }
-        match output_cfg.role {
-            OutputRole::Master => master_outputs.push(index),
-            OutputRole::Cue => cue_outputs.push(index),
-        }
-    }
-    let any_live = outputs.iter().any(Output::is_live);
-    if master_outputs.is_empty() && any_live {
-        // A config that named only a cue (or whose masters all failed to open) still needs to be
-        // audible somewhere.
-        master_outputs.extend(0..outputs.len());
-        cue_outputs.clear();
-    }
-    RoutedOutputs {
-        outputs,
-        master_outputs,
-        cue_outputs,
-    }
-}
-
-/// Whether two `(left, right)` device mappings touch at least one of the same channels.
-///
-/// The duplicate-output rule uses this instead of the device name alone: a 4-channel interface can
-/// carry main on `(0, 1)` and cue on `(2, 3)` without the two streams overlapping.
-fn channel_pairs_overlap(a: (u16, u16), b: (u16, u16)) -> bool {
-    a.0 == b.0 || a.0 == b.1 || a.1 == b.0 || a.1 == b.1
 }
 
 fn slot_error(target: &FxTarget) -> String {
@@ -1322,8 +1062,11 @@ mod tests {
 
     #[test]
     fn process_needs_no_device_and_writes_nothing_when_unrouted() {
+        // A mixer is DSP only: no stream, no ring, and nothing opened. `Sink` owns those, and a
+        // mixer with no destinations still renders both buses.
         let mut mixer = loaded(simple_dj(), 2);
-        assert!(mixer.outputs().is_empty() || !mixer.outputs().iter().any(Output::is_live));
+        let (master, cue) = mixer.routes();
+        assert!(master.is_empty() && cue.is_empty(), "a headless mixer routes nothing");
         tick(&mut mixer, 4);
         assert!(mixer.master_peak() > 0.0, "the master bus should carry audio");
     }
@@ -2003,14 +1746,17 @@ mod tests {
 
     #[test]
     fn duplicate_outputs_are_judged_by_device_channels_not_just_device_name() {
+        use output::channel_pairs_overlap;
         assert!(!channel_pairs_overlap((0, 1), (2, 3)));
         assert!(!channel_pairs_overlap((0, 2), (1, 3)), "interleaved pairs do not share a channel");
         assert!(channel_pairs_overlap((0, 1), (1, 2)));
         assert!(channel_pairs_overlap((2, 3), (2, 3)));
     }
 
+    /// The routing comes from the devices, not from the config: the sink reports what it could open
+    /// (and which streams had to be dropped as duplicates), the mixer applies it.
     #[test]
-    fn master_and_cue_routes_follow_the_configured_roles() {
+    fn the_sink_reports_the_routing_the_devices_allow() {
         let cfg = MixerConfig {
             outputs: vec![
                 OutputConfig::master(0, "main"),
@@ -2018,26 +1764,28 @@ mod tests {
             ],
             ..silent_test_channel()
         };
-        // The headless helper strips outputs, so build the routing question directly.
-        let mixer = Mixer::new(cfg.clone(), SAMPLE_RATE);
-        if let Ok(mixer) = mixer {
-            assert_eq!(mixer.master().outputs, vec![0]);
-            // On a machine where both outputs land on the same device and channel pair, the
-            // headphones stream is dropped and the cue goes unrouted; on a headless
-            // machine both are sinks and the configured route stands.
-            assert!(
-                mixer.cue().outputs == vec![1] || mixer.cue().outputs.is_empty(),
-                "cue routed to {:?}",
-                mixer.cue().outputs
-            );
-        }
-        // With no outputs at all, both route lists are empty and `process` still runs.
-        let mut mixer = headless(cfg);
+        let (mut sink, routes) =
+            Sink::open(&cfg, SAMPLE_RATE, BLOCK_SIZE, OutputTuning::default());
+        // Headless (CI) both destinations are sinks, so the configured route stands. On a machine
+        // where both land on the same device and channel pair the cue stream is dropped and its bus
+        // goes unrouted.
+        assert_eq!(routes.master, vec![0]);
+        assert!(
+            routes.cue == vec![1] || routes.cue.is_empty(),
+            "cue routed to {:?}",
+            routes.cue
+        );
+        let mut mixer = Mixer::with_routes(cfg, SAMPLE_RATE, routes).expect("the topology builds");
+        assert_eq!(mixer.routes().0, vec![0]);
+
+        // Delivering to sinks is a no-op, not a panic: a headless engine still mixes.
         let deck = Deck::new(ramp(10));
         deck.play();
         mixer.channel_mut(0).unwrap().replace_deck(deck);
         tick(&mut mixer, 2);
-        assert_eq!(mixer.outputs().writes(), 0);
+        sink.deliver(&mixer);
+        assert_eq!(sink.overruns(), 0);
+        assert!(mixer.master_peak() > 0.0);
     }
 
     /// The cue outputs carry a blend of the cue sends and the master mix; the default is cue only.
@@ -2089,8 +1837,10 @@ mod tests {
     /// device that is not there keeps the engine alive.
     #[test]
     fn output_bindings_are_reportable_and_refreshable() {
-        let mut mixer = Mixer::new(simple_dj(), SAMPLE_RATE).expect("the reference topology builds");
-        let listed = mixer.output_statuses();
+        let cfg = simple_dj();
+        let (mut sink, routes) =
+            Sink::open(&cfg, SAMPLE_RATE, BLOCK_SIZE, OutputTuning::default());
+        let listed = sink.statuses();
         assert_eq!(listed.len(), 2, "one status per configured destination");
         assert_eq!(listed[0].role, OutputRole::Master);
         assert_eq!(listed[1].role, OutputRole::Cue);
@@ -2105,11 +1855,12 @@ mod tests {
             );
         }
         // A refresh re-binds all of them and reports the same destinations.
-        let refreshed = mixer.refresh_outputs();
+        let (refreshed, routes_again) = sink.refresh(&cfg);
         assert_eq!(refreshed.len(), 2);
         assert_eq!(refreshed[0].role, OutputRole::Master);
+        assert_eq!(routes_again, routes);
 
-        // A configured device that is not there is reported, not fatal: the mixer builds, the deck
+        // A configured device that is not there is reported, not fatal: the engine builds, the deck
         // still plays, and the destination is listed as missing until a refresh finds it.
         let cfg = MixerConfig {
             outputs: vec![OutputConfig {
@@ -2118,13 +1869,17 @@ mod tests {
             }],
             ..silent_test_channel()
         };
-        let mut mixer = Mixer::new(cfg, SAMPLE_RATE).expect("a missing device must not fail the build");
-        assert_eq!(mixer.output_statuses()[0].state, OutputState::Missing);
-        assert_eq!(mixer.refresh_outputs()[0].state, OutputState::Missing);
+        let (mut sink, routes) =
+            Sink::open(&cfg, SAMPLE_RATE, BLOCK_SIZE, OutputTuning::default());
+        assert_eq!(sink.statuses()[0].state, OutputState::Missing);
+        assert_eq!(sink.refresh(&cfg).0[0].state, OutputState::Missing);
+        let mut mixer =
+            Mixer::with_routes(cfg, SAMPLE_RATE, routes).expect("a missing device must not fail it");
         let deck = Deck::new(tone(10));
         deck.play();
         mixer.channel_mut(0).unwrap().replace_deck(deck);
         tick(&mut mixer, 4);
+        sink.deliver(&mixer);
         assert!(mixer.master_peak() > 0.0, "the mix runs with no live output");
     }
 
@@ -2133,6 +1888,8 @@ mod tests {
     #[test]
     fn a_reload_keeps_the_music_and_replaces_the_config() {
         let mut mixer = loaded(simple_dj(), 2);
+        // A device holder for the refresh below: a reload no longer touches the sink itself.
+        let (mut sink, _) = Sink::open(&simple_dj(), SAMPLE_RATE, BLOCK_SIZE, OutputTuning::default());
         // Move a fader and start a deck, so both "kept" and "reset" are observable.
         mixer.set_fader(FaderTarget::Flow(0), -0.75).unwrap();
         mixer.set_fader(FaderTarget::Master, -0.5).unwrap();
@@ -2143,7 +1900,7 @@ mod tests {
 
         // A file that names one deck, gives the mix a different chain and a different trim, and no
         // outputs.
-        let statuses = mixer
+        mixer
             .reload(
                 r#"
                 [mixer.fx]
@@ -2158,9 +1915,13 @@ mod tests {
                 "#,
             )
             .expect("a valid file reloads");
+        // The destinations come from the file too: the caller reopens them and re-routes.
+        let (statuses, routes) = sink.refresh(mixer.config());
+        mixer.set_routes(routes);
         assert_eq!(mixer.channel_count(), 1, "the file's channel list replaces the old one");
         assert_eq!(statuses.len(), 1, "the destinations come from the file too");
         assert_eq!(statuses[0].state, OutputState::Missing, "and are reported as unavailable");
+        assert_eq!(mixer.routes().0, vec![0], "the surviving destination carries the mix");
 
         // The transport survived; the trim did not (it is a config value, and the file says +6 dB).
         assert!(mixer.deck(0).unwrap().current_frame() >= playing, "a reload must not stop the deck");
